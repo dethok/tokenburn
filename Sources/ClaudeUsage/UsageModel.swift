@@ -14,16 +14,18 @@ struct UsageWindow: Identifiable {
 
 enum UsageError: Error {
     case noToken
+    case expiredToken
     case network(String)
     case badResponse(String)
     case rateLimited(retryAfterSeconds: Double?)
 
     var message: String {
         switch self {
-        case .noToken: return "No valid Claude login. Limits need a Claude subscription login through Claude Code (open a session to refresh it). Cost estimates work without it."
+        case .noToken: return "No Claude subscription login found. Limits need one; cost estimates work without it."
+        case .expiredToken: return "Claude login expired. Run Claude Code once to refresh it."
         case .network(let m): return "Usage fetch failed: \(m)"
         case .badResponse(let m): return "Usage fetch failed: \(m)"
-        case .rateLimited: return "Rate limited — retrying shortly"
+        case .rateLimited: return "Rate limited."   // the model adds when it retries
         }
     }
 }
@@ -62,23 +64,41 @@ enum LimitsDisplay {
         return .withinPace
     }
 
+    /// What the menu bar gauge and hero ring show, and when it was true. Without Claude limits
+    /// (Codex-only, API key) that is the most-used Codex window, under its own name.
+    static func headline(_ claude: [UsageWindow], claudeAsOf: Date?, codex: [CodexWindow], codexAsOf: Date?,
+                         now: Date) -> (window: UsageWindow?, asOf: Date?) {
+        if !claude.isEmpty { return (headline(claude, now: now), claudeAsOf) }
+        let named = codex.map { UsageWindow(id: "codex:\($0.id)", label: "Codex · \($0.label.lowercased())",
+                                            utilization: $0.usedPercent, resetsAt: $0.resetsAt) }
+        return (headline(named, now: now), codexAsOf)
+    }
+
+    /// The soonest reset worth one extra fetch 30s after it. `done` = the last one fetched for;
+    /// anything within a minute of it counts as the same reset (the API's timestamps jitter).
+    static func resetToRefresh(_ resets: [Date?], done: Date?, now: Date) -> Date? {
+        resets.compactMap { $0 }
+            .filter { r in r.addingTimeInterval(30) > now && done.map { r.timeIntervalSince($0) > 60 } ?? true }
+            .min()
+    }
+
+    /// The first timer tick at or after the backoff deadline — when the automatic retry happens.
+    static func nextTry(backoffUntil: Date, nextTick: Date, interval: TimeInterval) -> Date {
+        nextTick.addingTimeInterval(max(0, (backoffUntil.timeIntervalSince(nextTick) / interval).rounded(.up)) * interval)
+    }
+
     static func isGaugeStale(lastSuccess: Date?, now: Date) -> Bool {
         lastSuccess.map { now.timeIntervalSince($0) > 15 * 60 } ?? true
     }
 
-    /// Claude header note. `failed` = the latest attempt did not succeed.
-    static func status(lastSuccess: Date?, failed: Bool, now: Date) -> String {
+    /// Section header note. `failed` = the latest attempt did not succeed; `waiting` = a window
+    /// has reset and its new figure has not arrived.
+    static func status(lastSuccess: Date?, failed: Bool, waiting: Bool = false, now: Date) -> String {
         guard let last = lastSuccess else { return "not connected" }
-        if !failed && !isGaugeStale(lastSuccess: last, now: now) { return "live" }
+        if !failed && !waiting && !isGaugeStale(lastSuccess: last, now: now) { return "live" }
         let f = DateFormatter()
         f.dateFormat = Calendar.current.isDate(last, inSameDayAs: now) ? "HH:mm" : "d MMM HH:mm"
         return "as of \(f.string(from: last))"
-    }
-
-    /// Codex-only user: a missing Claude login is expected, not a warning.
-    static func isQuietLoginError(noLogin: Bool, cost: CostSummary?, hasCodexLimits: Bool) -> Bool {
-        guard noLogin, let cost, cost.claude == nil else { return false }
-        return cost.codex != nil || hasCodexLimits
     }
 }
 
@@ -109,16 +129,15 @@ enum UsageFetcher {
         return nil
     }
 
-    private static func tokenFromCreds(_ data: Data) -> (token: String, plan: String?)? {
+    private static func parseCreds(_ data: Data) -> (token: String, plan: String?, expiresAt: Date)? {
         guard let obj = try? JSONSerialization.jsonObject(with: data) as? [String: Any] else { return nil }
         let oauth = (obj["claudeAiOauth"] as? [String: Any]) ?? obj
         guard let token = oauth["accessToken"] as? String,
               let expiresAt = oauth["expiresAt"] as? NSNumber else { return nil }
-        guard expiresAt.doubleValue / 1000 > Date().timeIntervalSince1970 else { return nil }
-        return (token, planLabel(from: oauth))
+        return (token, planLabel(from: oauth), Date(timeIntervalSince1970: expiresAt.doubleValue / 1000))
     }
 
-    private static func tokenFromKeychain() -> (token: String, plan: String?)? {
+    private static func keychainData() -> Data? {
         let process = Process()
         process.executableURL = URL(fileURLWithPath: "/usr/bin/security")
         process.arguments = ["find-generic-password", "-s", "Claude Code-credentials", "-w"]
@@ -129,25 +148,28 @@ enum UsageFetcher {
             try process.run()
             process.waitUntilExit()
             guard process.terminationStatus == 0 else { return nil }
-            let data = outPipe.fileHandleForReading.readDataToEndOfFile()
-            return tokenFromCreds(data)
+            return outPipe.fileHandleForReading.readDataToEndOfFile()
         } catch {
             return nil
         }
     }
 
-    private static func tokenFromFile() -> (token: String, plan: String?)? {
-        let path = AppPaths.claudeHome.appendingPathComponent(".credentials.json")
-        guard let data = try? Data(contentsOf: path) else { return nil }
-        return tokenFromCreds(data)
+    /// First unexpired login wins. Tells "never logged in" apart from "login expired".
+    static func resolveToken(keychain: Data?, file: Data?, now: Date) throws -> (token: String, source: String, plan: String?) {
+        var expired = false
+        for (data, source) in [(keychain, "keychain"), (file, "file")] {
+            guard let c = data.flatMap(parseCreds) else { continue }
+            if c.expiresAt > now { return (c.token, source, c.plan) }
+            expired = true
+        }
+        throw expired ? UsageError.expiredToken : UsageError.noToken
     }
 
     /// Returns (token, source-label, plan-label). Never logs the token itself. Plan is read from
     /// the same credentials JSON as the token — no second Keychain read.
     static func getToken() throws -> (token: String, source: String, plan: String?) {
-        if let t = tokenFromKeychain() { return (t.token, "keychain", t.plan) }
-        if let t = tokenFromFile() { return (t.token, "file", t.plan) }
-        throw UsageError.noToken
+        let file = try? Data(contentsOf: AppPaths.claudeHome.appendingPathComponent(".credentials.json"))
+        return try resolveToken(keychain: keychainData(), file: file, now: Date())
     }
 
     static func fetchUsage(token: String) async throws -> [String: Any] {
@@ -365,7 +387,7 @@ final class UsageModel {
     var codexWindows: [CodexWindow] = []
     var codexPlanType: String?
     var codexSource: CodexUsage.Source?
-    private var codexAsOf: Date?   // when the Codex numbers were true: live fetch time or log mtime
+    private(set) var codexAsOf: Date?   // when the Codex numbers were true: live fetch time or log mtime
 
     var isCostComputing = false
     var todayCostUSD: Double?      // always day-granular (from the 7d range) — the "All" range may bucket by week
@@ -382,6 +404,8 @@ final class UsageModel {
     var menuBarIsDark = true { didSet { updateGaugeImage() } }   // the status button's appearance
 
     private var timer: Timer?
+    private var resetTask: Task<Void, Never>?
+    private var refreshedReset: Date?
 
     init() {
         EventLog.truncateIfNeeded()
@@ -399,21 +423,33 @@ final class UsageModel {
         await refreshCost()
     }
 
-    /// Popover-open trigger: skips if within the 429 backoff window, or if the last attempt
-    /// (success or failure) was under 60s ago.
+    /// Popover-open trigger: skips if the last attempt was under 60s ago. A 429 backoff holds
+    /// back only the Claude fetch.
     func refreshOnPopoverOpen() async {
         tick()
-        guard !isInBackoff else { return }
         if let last = lastAttemptDate, Date().timeIntervalSince(last) < 60 { return }
-        await refresh()
+        await refresh(claude: !isInBackoff)
     }
 
-    /// 5-min timer trigger: the API fetch is skipped during a 429 backoff (300s cadence already
-    /// covers the popover's 60s debounce); the local cost scan always runs.
+    /// 5-min timer trigger: the Claude fetch is skipped during a 429 backoff; Codex and the local
+    /// cost scan always run.
     private func refreshOnTimer() async {
-        if !isInBackoff { await refresh() }
-        tick()   // staleness and resets move on even while fetches are backed off
+        await refresh(claude: !isInBackoff)
         await refreshCost()
+    }
+
+    /// One extra fetch 30s after the soonest reset, so "waiting for update" is brief.
+    private func scheduleResetRefresh() {
+        resetTask?.cancel()
+        let resets = windows.map(\.resetsAt) + codexWindows.map(\.resetsAt)
+        guard let reset = LimitsDisplay.resetToRefresh(resets, done: refreshedReset, now: Date()) else { return }
+        resetTask = Task { [weak self] in
+            try? await Task.sleep(for: .seconds(reset.timeIntervalSinceNow + 30))
+            guard !Task.isCancelled, let self else { return }
+            self.refreshedReset = reset
+            // Its own task: refresh() reschedules, and cancelling this one must not abort the fetch.
+            Task { await self.refresh(claude: !self.isInBackoff) }
+        }
     }
 
     private var isInBackoff: Bool {
@@ -451,7 +487,8 @@ final class UsageModel {
             codexWindows: codexWindows,
             costTodayClaude: todayCostUSD,
             costTodayCodex: codexTodayCostUSD,
-            limitsAsOf: windows.isEmpty ? codexAsOf : lastFetchDate
+            claudeAsOf: lastFetchDate,
+            codexAsOf: codexAsOf
         )
     }
 
@@ -468,13 +505,8 @@ final class UsageModel {
         )
     }
 
-    var headlineWindow: UsageWindow? { LimitsDisplay.headline(windows, now: now) }
-    private var gaugePct: Int? { LimitsDisplay.pct(headlineWindow, now: now) }
-
-    /// Only shown when there is no gauge image, i.e. no limits loaded.
-    var menuBarTitle: String {
-        guard let pct = gaugePct else { return "✳ !" }
-        return "✳ \(pct)%"
+    var headline: (window: UsageWindow?, asOf: Date?) {
+        LimitsDisplay.headline(windows, claudeAsOf: lastFetchDate, codex: codexWindows, codexAsOf: codexAsOf, now: now)
     }
 
     private func tick() {
@@ -486,13 +518,14 @@ final class UsageModel {
     /// gauge is rasterized here instead and displayed as a plain NSImage. Cached on what it draws
     /// (%, dimmed, menu bar appearance) to avoid re-rendering when nothing changed.
     private func updateGaugeImage() {
-        guard !windows.isEmpty else {
+        let (window, asOf) = headline
+        guard window != nil else {
             gaugeImage = nil
             lastRenderedGauge = nil
             return
         }
-        let pct = gaugePct
-        let stale = LimitsDisplay.isGaugeStale(lastSuccess: lastFetchDate, now: now)
+        let pct = LimitsDisplay.pct(window, now: now)
+        let stale = LimitsDisplay.isGaugeStale(lastSuccess: asOf, now: now)
         let key = "\(String(describing: pct)) \(stale) \(menuBarIsDark)"
         guard key != lastRenderedGauge else { return }
         lastRenderedGauge = key
@@ -516,11 +549,31 @@ final class UsageModel {
         return max(retryAfter ?? 0, minutes * 60)
     }
 
-    func refresh() async {
+    func refresh(claude: Bool = true) async {
         isFetching = true
         defer { isFetching = false }
         lastAttemptDate = Date()
         async let codex = Task.detached(priority: .utility) { await CodexFetcher.loadPreferringLive() }.value
+        if claude { await refreshClaude() }
+        if let usage = await codex {
+            codexWindows = usage.windows
+            codexPlanType = usage.planType
+            codexSource = usage.source
+            if case .localLog(let mtime) = usage.source { codexAsOf = mtime } else { codexAsOf = Date() }
+            EventLog.append(source: "codex", ok: true, detail: "\(usage.windows.count) windows")
+        } else {
+            codexWindows = []
+            codexPlanType = nil
+            codexSource = nil
+            codexAsOf = nil
+            EventLog.append(source: "codex", ok: false, detail: "no data")
+        }
+        tick()
+        writeSnapshot()
+        scheduleResetRefresh()
+    }
+
+    private func refreshClaude() async {
         do {
             let (token, source, plan) = try UsageFetcher.getToken()
             tokenSource = source
@@ -553,29 +606,19 @@ final class UsageModel {
                 // ponytail: no reset here on purpose — a manually-triggered 429 still advances
                 // the same consecutive-failure step, it doesn't get a shorter "fresh" backoff.
                 backoffStep += 1
-                backoffUntil = Date().addingTimeInterval(Self.backoffSeconds(step: backoffStep, retryAfter: retryAfter))
+                let until = Date().addingTimeInterval(Self.backoffSeconds(step: backoffStep, retryAfter: retryAfter))
+                backoffUntil = until
+                let next = LimitsDisplay.nextTry(backoffUntil: until, nextTick: timer?.fireDate ?? until, interval: 300)
+                let hhmm = DateFormatter()
+                hhmm.dateFormat = "HH:mm"
+                errorMessage = "Rate limited. Next try at \(hhmm.string(from: next))."
             }
-            EventLog.append(source: "claude", ok: false, detail: e.message)
+            EventLog.append(source: "claude", ok: false, detail: errorMessage ?? "")
         } catch {
             lastFetchOK = false
             errorIsNoLogin = false
             errorMessage = error.localizedDescription
             EventLog.append(source: "claude", ok: false, detail: error.localizedDescription)
         }
-        if let usage = await codex {
-            codexWindows = usage.windows
-            codexPlanType = usage.planType
-            codexSource = usage.source
-            if case .localLog(let mtime) = usage.source { codexAsOf = mtime } else { codexAsOf = Date() }
-            EventLog.append(source: "codex", ok: true, detail: "\(usage.windows.count) windows")
-        } else {
-            codexWindows = []
-            codexPlanType = nil
-            codexSource = nil
-            codexAsOf = nil
-            EventLog.append(source: "codex", ok: false, detail: "no data")
-        }
-        tick()
-        writeSnapshot()
     }
 }

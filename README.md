@@ -14,7 +14,7 @@ brew install tokenburn
 
 Homebrew refuses formulae from a tap you haven't trusted, hence the `brew trust` line.
 
-This builds TokenBurn from source on your machine (there is no signed download yet). The app is put in `$(brew --prefix)/opt/tokenburn/TokenBurn.app`, and the `tokenburn` command starts it. It has no Dock icon; look in the menu bar. To have it show up in Launchpad and Spotlight, link it into Applications:
+This builds TokenBurn from source on your machine (there is no signed download yet), which needs macOS 15.6 or later with Swift 6.2 (see Requirements). The app is put in `$(brew --prefix)/opt/tokenburn/TokenBurn.app`, and the `tokenburn` command starts it. It has no Dock icon; look in the menu bar. To have it in your Applications folder, link it there:
 
 ```
 ln -s "$(brew --prefix)/opt/tokenburn/TokenBurn.app" /Applications/TokenBurn.app
@@ -23,6 +23,7 @@ ln -s "$(brew --prefix)/opt/tokenburn/TokenBurn.app" /Applications/TokenBurn.app
 ### Manual build (fallback)
 
 ```
+# needs macOS 15.6 or later with Swift 6.2
 git clone https://github.com/dethok/tokenburn.git
 cd tokenburn
 bash build.sh
@@ -46,6 +47,18 @@ This builds the app and installs it to `~/Applications/TokenBurn.app`. Launch it
 - Some background requests are never written to the logs, so the true figure is a little higher.
 - Models without a published price are shown as tokens, not dollars.
 - It is an estimate, not a bill.
+- It will not match Claude Code's `/cost`: that covers one session, while TokenBurn adds up every log on this Mac, plus Codex.
+
+## Custom config folders
+
+If you set `CLAUDE_CONFIG_DIR` or `CODEX_HOME` in a shell profile, an app started from Finder or at login does not see it. Set it for apps before launching TokenBurn:
+
+```
+launchctl setenv CLAUDE_CONFIG_DIR /path/to/claude-config
+launchctl setenv CODEX_HOME /path/to/codex-home
+```
+
+This lasts until you restart your Mac, so run it again after a reboot.
 
 ## Privacy
 

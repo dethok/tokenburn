@@ -28,23 +28,8 @@ enum CodexFetcher {
         return f
     }()
 
-    private static func newestSessionFile() -> URL? {
-        let root = AppPaths.codexLogs
-        guard let enumerator = FileManager.default.enumerator(
-            at: root,
-            includingPropertiesForKeys: [.contentModificationDateKey],
-            options: [.skipsHiddenFiles]
-        ) else { return nil }
-
-        var newest: (url: URL, mtime: Date)?
-        for case let url as URL in enumerator {
-            guard url.pathExtension == "jsonl" else { continue }
-            guard let mtime = (try? url.resourceValues(forKeys: [.contentModificationDateKey]))?.contentModificationDate else { continue }
-            if newest == nil || mtime > newest!.mtime {
-                newest = (url, mtime)
-            }
-        }
-        return newest?.url
+    static func newestSessionFile(under root: URL = AppPaths.codexLogs) -> URL? {
+        LogReader.files(under: root).max { $0.mtime < $1.mtime }?.url
     }
 
     /// Depth-first search for a "rate_limits" key anywhere in a decoded JSON line.

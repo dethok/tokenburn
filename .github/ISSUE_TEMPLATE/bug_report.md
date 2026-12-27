@@ -15,4 +15,4 @@ labels: bug
 
 **Steps to reproduce**
 
-**Logs** (if relevant, `~/Library/Application Support/ClaudeUsage/app.log` — strip anything you don't want to share; it never contains tokens)
+**Logs** (if relevant, `~/Library/Application Support/TokenBurn/app.log` — strip anything you don't want to share; it never contains tokens)

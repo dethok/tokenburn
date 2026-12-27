@@ -116,4 +116,20 @@ for (const [name, status, note] of [
 const never = await texts({ ...JSON.parse(bare), generatedAt: "1970-01-01T00:00:00Z" }, "medium");
 assert.ok(!never.some((s) => s.startsWith("stale")), "never fetched: no giant stale age");
 assert.ok((await texts(base, "small")).includes("9"), "fresh session still shows its number");
-console.log("selftest: 11/11 OK");
+
+// Each tool is judged by its own time; snapshots without the new keys fall back to generatedAt.
+const ago = (min) => new Date(now - min * 60e3).toISOString();
+const oldCodex = await texts({ ...base, claudeAsOf: ago(2), codexAsOf: ago(180) }, "medium");
+assert.ok(oldCodex.some((s) => s.startsWith("stale 180m · resets")), "old Codex row says stale");
+assert.ok(!oldCodex.includes("stale 180m"), "fresh Claude header is not stale");
+const oldClaude = await texts({ ...base, claudeAsOf: ago(180), codexAsOf: ago(2) }, "medium");
+assert.ok(oldClaude.includes("stale 180m") && !oldClaude.some((s) => s.startsWith("stale 180m ·")), "only Claude stale");
+const legacy = await texts(JSON.parse(stale), "medium");
+assert.ok(legacy.includes("stale 180m") && legacy.some((s) => s.startsWith("stale 180m ·")), "fallback to generatedAt");
+
+// A window the Mac sent without usedPct: reset, waiting.
+const noPct = ({ usedPct, ...w }) => w;
+const waiting = await texts({ ...base, claude: base.claude.map(noPct), codex: base.codex.map(noPct) }, "medium");
+assert.ok(waiting.filter((s) => s.includes("reset, waiting for update")).length === 4, "every row says waiting");
+assert.ok(!waiting.some((s) => /NaN|undefined|no session data|^\d+%/.test(s)), `got ${waiting.join(" | ")}`);
+console.log("selftest: 17/17 OK");

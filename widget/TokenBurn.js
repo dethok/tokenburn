@@ -54,9 +54,15 @@ function elapsedFrac(win, windowMs) {
   return f > 0 && f <= 1 ? f : null;
 }
 
-// Its reset has passed: the percentage belongs to a window that no longer exists.
+// Its reset has passed (the Mac then omits usedPct): the old percentage is for a
+// window that no longer exists.
 function isExpired(win) {
-  return !!(win && win.resetsAt && Date.parse(win.resetsAt) <= Date.now());
+  return !!(win && (win.usedPct == null || (win.resetsAt && Date.parse(win.resetsAt) <= Date.now())));
+}
+
+// Minutes since one tool's limits were last true; older snapshots only have generatedAt.
+function ageMin(status, tool) {
+  return (Date.now() - Date.parse(status[`${tool}AsOf`] || status.generatedAt)) / 60000;
 }
 
 // elapsed% of the window minus used% — positive = under pace, negative = over.
@@ -222,23 +228,24 @@ function addBar(stack, usedFrac, width, paceFrac) {
   img.imageSize = new Size(width, 6);
 }
 
-function addFreshnessDot(stack, status) {
-  const hasLimits = (status.claude || []).length + (status.codex || []).length > 0;
-  const ageMin = (Date.now() - Date.parse(status.generatedAt)) / 60000;
+// Green = `tool`'s limits are current. Gray with no limits, old ones, or a reset still pending.
+function addFreshnessDot(stack, status, tool) {
+  const windows = status[tool] || [];
+  const age = ageMin(status, tool);
   const dot = stack.addStack();
   dot.size = new Size(6, 6);
   dot.cornerRadius = 3;
-  dot.backgroundColor = !hasLimits || ageMin > 30 ? GRAY : GREEN;
-  if (hasLimits && ageMin > 30) {
+  dot.backgroundColor = !windows.length || age > 30 || windows.some(isExpired) ? GRAY : GREEN;
+  if (windows.length && age > 30) {
     stack.addSpacer(3);
-    const t = stack.addText(`stale ${Math.round(ageMin)}m`);
+    const t = stack.addText(`stale ${Math.round(age)}m`);
     t.font = Font.systemFont(8);
     t.textColor = GRAY;
   }
 }
 
 // One per-window row: "label  N%" + bar + "resets · in Xd · M% under pace".
-function addWindowRow(col, label, win, windowMs, barWidth) {
+function addWindowRow(col, label, win, windowMs, barWidth, staleMin = 0) {
   const head = col.addStack();
   head.centerAlignContent();
   const l = head.addText(label);
@@ -248,7 +255,7 @@ function addWindowRow(col, label, win, windowMs, barWidth) {
   const expired = isExpired(win);
   const p = head.addText(expired ? "—" : `${Math.round(win.usedPct)}%`);
   p.font = Font.boldSystemFont(12);
-  p.textColor = expired ? GRAY : GREEN;
+  p.textColor = expired || staleMin > 30 ? GRAY : GREEN;
 
   col.addSpacer(2);
   addBar(col, expired ? 0 : win.usedPct / 100, barWidth, elapsedFrac(win, windowMs));
@@ -258,6 +265,7 @@ function addWindowRow(col, label, win, windowMs, barWidth) {
   sub.centerAlignContent();
   const bits = [];
   const cd = fmtCountdown(win.resetsAt);
+  if (staleMin > 30) bits.push(`stale ${Math.round(staleMin)}m`);
   if (expired) bits.push("reset, waiting for update");
   else if (cd) bits.push(`resets ${cd}`);
   const s = sub.addText(bits.join(" · ") || " ");
@@ -288,7 +296,7 @@ function setupWidget() {
   t.font = Font.boldSystemFont(14);
   t.textColor = GREEN;
   w.addSpacer(6);
-  const m = w.addText("Waiting for Mac snapshot…\nIs ClaudeUsage running and\nScriptable iCloud enabled?");
+  const m = w.addText("Waiting for Mac snapshot…\nIs TokenBurn running and\nScriptable iCloud enabled?");
   m.font = Font.systemFont(11);
   m.textColor = GRAY;
   // Diagnostic: what this device actually sees in the synced folder.
@@ -354,7 +362,7 @@ function buildSmall(status) {
   t.font = Font.boldSystemFont(11);
   t.textColor = Color.white();
   head.addSpacer();
-  addFreshnessDot(head, status);
+  addFreshnessDot(head, status, "claude");
   w.addSpacer(4);
   const col = w.addStack();
   col.layoutVertically();
@@ -380,7 +388,7 @@ function buildMedium(status) {
     plan.textColor = GRAY;
   }
   head.addSpacer(6);
-  addFreshnessDot(head, status);
+  addFreshnessDot(head, status, (status.claude || []).length ? "claude" : "codex");
   head.addSpacer();
   const c = status.costTodayUSD || {};
   if (c.claude != null || c.codex != null) {
@@ -420,7 +428,7 @@ function buildMedium(status) {
   const codexWeekly = pick(status.codex, /week/i) || (status.codex || [])[0];
   if (codexWeekly) {
     colR.addSpacer(5);
-    addWindowRow(colR, "codex", codexWeekly, WEEK_MS, BAR_W);
+    addWindowRow(colR, "codex", codexWeekly, WEEK_MS, BAR_W, ageMin(status, "codex"));
   }
 
   return w;

@@ -7,7 +7,7 @@ import Foundation
 private struct SnapshotWindow: Codable {
     let id: String
     let label: String
-    let usedPct: Double
+    let usedPct: Double?   // omitted once the reset has passed: the old figure is no longer real
     let resetsAt: Date?
 }
 
@@ -18,6 +18,8 @@ private struct SnapshotCost: Codable {
 
 private struct WidgetSnapshot: Codable {
     let generatedAt: Date
+    let claudeAsOf: Date?   // when each tool's limits were last true
+    let codexAsOf: Date?
     let claudePlan: String?
     let codexPlan: String?
     let claude: [SnapshotWindow]
@@ -39,19 +41,41 @@ enum SnapshotStore {
         return e
     }()
 
+    private static let decoder: JSONDecoder = {
+        let d = JSONDecoder()
+        d.dateDecodingStrategy = .iso8601
+        return d
+    }()
+
     /// generatedAt is when the limits were last true, not when the file was written (1970 = never).
-    /// Windows whose reset has passed are left out: their percentage is no longer real.
+    /// Windows whose reset has passed stay, without usedPct, so the widget can say why. A tool with
+    /// no limits right now (offline or logged out at launch) keeps the `previous` file's for a day,
+    /// under their own older time, so costs stay current without hiding or freshening old limits.
     static func payload(claudePlan: String?, codexPlan: String?, claudeWindows: [UsageWindow], codexWindows: [CodexWindow],
-                        costTodayClaude: Double?, costTodayCodex: Double?, limitsAsOf: Date?,
-                        samples: [UsageSample], now: Date) -> Data? {
-        try? encoder.encode(WidgetSnapshot(
-            generatedAt: limitsAsOf ?? Date(timeIntervalSince1970: 0),
-            claudePlan: claudePlan,
-            codexPlan: codexPlan,
-            claude: claudeWindows.filter { !$0.isExpired(now) }
-                .map { SnapshotWindow(id: $0.id, label: $0.label, usedPct: $0.utilization, resetsAt: $0.resetsAt) },
-            codex: codexWindows.filter { !$0.isExpired(now) }
-                .map { SnapshotWindow(id: $0.id, label: $0.label, usedPct: $0.usedPercent, resetsAt: $0.resetsAt) },
+                        costTodayClaude: Double?, costTodayCodex: Double?,
+                        claudeAsOf: Date?, codexAsOf: Date?, samples: [UsageSample], previous: Data?, now: Date) -> Data? {
+        typealias Tool = (windows: [SnapshotWindow], asOf: Date?, plan: String?)
+        func current(_ new: Tool, else old: Tool?) -> Tool {
+            guard new.windows.isEmpty, let old, let asOf = old.asOf, now.timeIntervalSince(asOf) < 86400 else { return new }
+            return (old.windows.map { w in
+                SnapshotWindow(id: w.id, label: w.label, usedPct: w.resetsAt.map { $0 <= now } == true ? nil : w.usedPct, resetsAt: w.resetsAt)
+            }, asOf, old.plan)
+        }
+        let old = previous.flatMap { try? decoder.decode(WidgetSnapshot.self, from: $0) }
+        let claude = current((
+            claudeWindows.map { SnapshotWindow(id: $0.id, label: $0.label, usedPct: $0.isExpired(now) ? nil : $0.utilization, resetsAt: $0.resetsAt) },
+            claudeAsOf, claudePlan), else: old.map { ($0.claude, $0.claudeAsOf, $0.claudePlan) })
+        let codex = current((
+            codexWindows.map { SnapshotWindow(id: $0.id, label: $0.label, usedPct: $0.isExpired(now) ? nil : $0.usedPercent, resetsAt: $0.resetsAt) },
+            codexAsOf, codexPlan), else: old.map { ($0.codex, $0.codexAsOf, $0.codexPlan) })
+        return try? encoder.encode(WidgetSnapshot(
+            generatedAt: (claude.windows.isEmpty ? codex.asOf : claude.asOf) ?? Date(timeIntervalSince1970: 0),
+            claudeAsOf: claude.asOf,
+            codexAsOf: codex.asOf,
+            claudePlan: claude.plan,
+            codexPlan: codex.plan,
+            claude: claude.windows,
+            codex: codex.windows,
             costTodayUSD: SnapshotCost(claude: costTodayClaude, codex: costTodayCodex),
             samples: samples
         ))
@@ -67,14 +91,16 @@ enum SnapshotStore {
         codexWindows: [CodexWindow],
         costTodayClaude: Double?,
         costTodayCodex: Double?,
-        limitsAsOf: Date?
+        claudeAsOf: Date?,
+        codexAsOf: Date?
     ) {
         let now = Date()
         Task.detached(priority: .utility) {
             guard let data = payload(claudePlan: claudePlan, codexPlan: codexPlan, claudeWindows: claudeWindows,
                                      codexWindows: codexWindows, costTodayClaude: costTodayClaude,
-                                     costTodayCodex: costTodayCodex, limitsAsOf: limitsAsOf,
-                                     samples: SampleStore.load(), now: now) else { return }
+                                     costTodayCodex: costTodayCodex,
+                                     claudeAsOf: claudeAsOf, codexAsOf: codexAsOf,
+                                     samples: SampleStore.load(), previous: try? Data(contentsOf: primaryURL), now: now) else { return }
             try? data.write(to: primaryURL, options: .atomic)
 
             var isDir: ObjCBool = false

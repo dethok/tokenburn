@@ -175,6 +175,13 @@ func shouldShowETA(_ eta: Date?, resetsAt: Date?) -> Bool {
     return eta < resetsAt
 }
 
+/// Spend chart bar width and gap: `count` bars never exceed `width`, however long the history.
+func barLayout(width: CGFloat, count: Int) -> (bar: CGFloat, gap: CGFloat) {
+    let slot = width / CGFloat(max(count, 1))
+    let gap = min(3, slot / 4)
+    return (min(22, slot - gap), gap)
+}
+
 let etaTooltip = "Projected time your session limit reaches 100% at the current burn rate (based on the last 45 minutes). Shown only when that would happen before the session resets."
 
 let paceOkTooltip = "At the current burn rate you won't hit the session limit before it resets — nothing to worry about."
@@ -651,20 +658,18 @@ private var noLogsMessage: String {
 }
 
 /// Local-only spend breakdown — Claude from CostScanner's cache, Codex from CodexCostScanner's.
-/// The 7D/30D/All pills scope the chart, headline total, by-model split, and by-folder list.
+/// The hero's 7D/30D/All pills scope the chart, by-model split, and by-folder list.
 private struct InsightsView: View {
     let model: UsageModel
+    let range: InsightsRange
     @Environment(\.colorScheme) private var colorScheme
-    @State private var range: InsightsRange = .all
 
     private var claude: CostScanner.Insights? { model.insightsByRange[range] }
     private var codex: CodexCostScanner.Insights? { model.codexInsightsByRange[range] }
 
     var body: some View {
         VStack(alignment: .leading, spacing: 14) {
-            rangeRow
             if let summary = model.costSummary(range), summary.hasData {
-                headline(summary)
                 if let claude, claude.hasData {
                     claudeSpendChart(claude.dailyLast30)
                     byModel(claude.byModel)
@@ -686,50 +691,34 @@ private struct InsightsView: View {
         }
     }
 
-    private var rangeRow: some View {
-        HStack(spacing: 6) {
-            ForEach(InsightsRange.allCases, id: \.self) { r in
-                RangePill(title: r.label, isActive: range == r) { range = r }
-            }
-            Spacer()
-        }
-    }
-
-    private func headline(_ summary: CostSummary) -> some View {
-        VStack(alignment: .leading, spacing: 2) {
-            Text(rangeLabel(range, firstDay: summary.firstDay))
-                .font(.system(size: 11))
-                .foregroundStyle(Color.textMuted(colorScheme))
-            Text(dollars(summary.total))
-                .font(.system(size: 24, weight: .semibold, design: .serif))
-                .foregroundStyle(Color.textPrimary(colorScheme))
-            CostBreakdown(summary: summary, range: range)
-        }
-    }
-
     private func claudeSpendChart(_ days: [CostScanner.DayCost]) -> some View {
-        let maxCost = max(days.map(\.costUSD).max() ?? 0, 0.01)
+        spendChart("Claude · spend", days.map { ($0.day, $0.costUSD) }, peak: dollars)
+    }
+
+    private func spendChart(_ title: String, _ bars: [(day: String, value: Double)], peak: (Double) -> String) -> some View {
+        let top = bars.map(\.value).max() ?? 0
+        let unit = bars.first?.day.contains("-W") == true ? "week" : "day"
         let todayKey = CostScanner.dayFormatter.string(from: Date())
         return VStack(alignment: .leading, spacing: 6) {
             HStack {
-                Text("Claude · spend")
+                Text(title)
                     .font(.system(size: 12))
                     .foregroundStyle(Color.textMuted(colorScheme))
                 Spacer()
-                Text("\(dollars(maxCost))/bucket")
+                Text("peak \(peak(top))/\(unit)")
                     .font(.system(size: 10))
                     .monospacedDigit()
                     .foregroundStyle(Color.textMuted(colorScheme))
             }
             GeometryReader { geo in
-                // Cap bar width so a handful of buckets (7D) don't stretch into wide blobs;
+                // Bar width is capped so a handful of buckets (7D) don't stretch into wide blobs;
                 // center the row instead of letting the HStack force them to fill the width.
-                let barWidth = min(22, geo.size.width / CGFloat(max(days.count, 1)) - 3)
-                HStack(alignment: .bottom, spacing: 3) {
-                    ForEach(days) { d in
+                let layout = barLayout(width: geo.size.width, count: bars.count)
+                HStack(alignment: .bottom, spacing: layout.gap) {
+                    ForEach(bars, id: \.day) { b in
                         RoundedRectangle(cornerRadius: 3)
-                            .fill(d.day == todayKey ? Color.white : Color.statusGreen)
-                            .frame(width: max(barWidth, 1), height: d.costUSD > 0 ? max(3, 40 * CGFloat(d.costUSD / maxCost)) : 1.5)
+                            .fill(b.day == todayKey ? Color.white : Color.statusGreen)
+                            .frame(width: layout.bar, height: b.value > 0 ? max(3, 40 * CGFloat(b.value / top)) : 1.5)
                     }
                 }
                 .frame(maxWidth: .infinity, alignment: .center)
@@ -796,32 +785,7 @@ private struct InsightsView: View {
     }
 
     private func codexSpendChart(_ days: [CodexCostScanner.DayTokens]) -> some View {
-        let maxTokens = max(days.map(\.tokens).max() ?? 0, 1)
-        let todayKey = CostScanner.dayFormatter.string(from: Date())
-        return VStack(alignment: .leading, spacing: 6) {
-            HStack {
-                Text("Codex · tokens")
-                    .font(.system(size: 12))
-                    .foregroundStyle(Color.textMuted(colorScheme))
-                Spacer()
-                Text("\(tokenLabel(maxTokens))/bucket")
-                    .font(.system(size: 10))
-                    .monospacedDigit()
-                    .foregroundStyle(Color.textMuted(colorScheme))
-            }
-            GeometryReader { geo in
-                let barWidth = min(22, geo.size.width / CGFloat(max(days.count, 1)) - 3)
-                HStack(alignment: .bottom, spacing: 3) {
-                    ForEach(days) { d in
-                        RoundedRectangle(cornerRadius: 3)
-                            .fill(d.day == todayKey ? Color.white : Color.statusGreen)
-                            .frame(width: max(barWidth, 1), height: d.tokens > 0 ? max(3, 40 * CGFloat(d.tokens) / CGFloat(maxTokens)) : 1.5)
-                    }
-                }
-                .frame(maxWidth: .infinity, alignment: .center)
-            }
-            .frame(height: 40)
-        }
+        spendChart("Codex · tokens", days.map { ($0.day, Double($0.tokens)) }, peak: { tokenLabel(Int64($0)) })
     }
 
     private func codexByModel(_ models: [CodexCostScanner.ModelTokens]) -> some View {
@@ -859,13 +823,16 @@ struct PopoverContentView: View {
     enum Tab { case limits, insights }
     @State private var selectedTab: Tab
 
-    init(model: UsageModel, initialTab: Tab = .limits) {
+    /// Called when the content's height changes, so the panel can be resized to match.
+    var onResize: () -> Void = {}
+
+    init(model: UsageModel, initialTab: Tab = .limits, onResize: @escaping () -> Void = {}) {
         self.model = model
+        self.onResize = onResize
         _selectedTab = State(initialValue: initialTab)
     }
 
-    // Independent of InsightsView's own range picker — hero just reads the already-cached
-    // per-range aggregate for its headline $ figure.
+    // One range for the hero total and everything in Insights.
     @State private var heroRange: InsightsRange = .all
 
     private var remainingWindows: [UsageWindow] {
@@ -884,16 +851,29 @@ struct PopoverContentView: View {
 
     var body: some View {
         VStack(alignment: .leading, spacing: 14) {
-            headerRow
-            heroRow
-            tabRow
-            switch selectedTab {
-            case .limits:
-                claudeSection
-                codexBlock
-            case .insights:
-                InsightsView(model: model)
+            // Header and footer stay put; only the middle scrolls when the screen is too short.
+            VStack(alignment: .leading, spacing: 14) {
+                headerRow
+                heroRow
+                tabRow
             }
+            .onGeometryChange(for: CGFloat.self, of: \.size.height) { _ in onResize() }
+            ScrollView {
+                VStack(alignment: .leading, spacing: 14) {
+                    switch selectedTab {
+                    case .limits:
+                        claudeSection
+                        codexBlock
+                    case .insights:
+                        InsightsView(model: model, range: heroRange)
+                    }
+                }
+                .padding(.horizontal, 16)   // the scroller sits at the panel edge, not over the text
+                .onGeometryChange(for: CGFloat.self, of: \.size.height) { _ in onResize() }
+            }
+            .scrollBounceBehavior(.basedOnSize)
+            .padding(.horizontal, -16)
+            .id(selectedTab)   // a new tab starts at the top
             footerRow
         }
         .padding(16)
@@ -984,7 +964,7 @@ struct PopoverContentView: View {
             }
             HStack(spacing: 4) {
                 Image(systemName: "checkmark.seal")
-                Text("local estimate at API prices, not a charge")
+                Text("estimate at API prices, not your bill")
                     .fixedSize(horizontal: false, vertical: true)
             }
             .font(.system(size: 11))
@@ -1027,8 +1007,8 @@ struct PopoverContentView: View {
     }
 
     private var heroRight: some View {
-        // Session window, else the most-used one under its own name.
-        let w = model.headlineWindow
+        // Session window, else the most-used one under its own name (a Codex one if no Claude limits).
+        let (w, asOf) = model.headline
         let isSession = w?.isSession ?? true
         let pct = LimitsDisplay.pct(w, now: model.now)
         return VStack(alignment: .leading, spacing: 6) {
@@ -1037,6 +1017,12 @@ struct PopoverContentView: View {
                 .lineLimit(2)
                 .fixedSize(horizontal: false, vertical: true)
                 .foregroundStyle(Color.textMuted(colorScheme))
+            // Claude's age is in its section header; a Codex figure up here carries its own.
+            if let w, w.id.hasPrefix("codex:"), LimitsDisplay.isGaugeStale(lastSuccess: asOf, now: model.now) {
+                Text(LimitsDisplay.status(lastSuccess: asOf, failed: true, now: model.now))
+                    .font(.system(size: 11))
+                    .foregroundStyle(Color.statusAmber)
+            }
             HeroRingGauge(pct: pct, pacePct: isSession && pct != nil ? expectedPct(resetsAt: w?.resetsAt, windowDays: 5.0 / 24.0) : nil)
             if let w {
                 // "NN% left" merged into the reset line; pace note below. Verified real
@@ -1066,12 +1052,12 @@ struct PopoverContentView: View {
                 .font(.system(size: 11))
                 .foregroundStyle(Color.statusRed)
         case .caps(let eta):
-            // Short form ("caps ~HH:mm") — "at this pace," doesn't fit the 120pt column
+            // Short form ("limit ~HH:mm") — "at this pace," doesn't fit the 120pt column
             // and truncated with an ellipsis; the ⓘ-adjacent pace context is obvious
             // without it. Verified: all HH:mm boundary values render at the same 67pt
             // (monospaced digits), comfortably under the column.
             HStack(spacing: 3) {
-                Text("caps ~\(hhmmFormatter.string(from: eta))")
+                Text("limit ~\(hhmmFormatter.string(from: eta))")
                     .font(.system(size: 11))
                     .monospacedDigit()
                     .lineLimit(1)
@@ -1101,15 +1087,11 @@ struct PopoverContentView: View {
 
     // MARK: Claude section
 
-    private var isQuietError: Bool {
-        LimitsDisplay.isQuietLoginError(noLogin: model.errorIsNoLogin, cost: model.costSummary(.all),
-                                        hasCodexLimits: !model.codexWindows.isEmpty)
-    }
-
     private var claudeStatus: (text: String, color: Color) {
-        let text = LimitsDisplay.status(lastSuccess: model.lastFetchDate, failed: model.errorMessage != nil, now: model.now)
+        let text = LimitsDisplay.status(lastSuccess: model.lastFetchDate, failed: model.errorMessage != nil,
+                                        waiting: model.windows.contains { $0.isExpired(model.now) }, now: model.now)
         if text == "live" { return (text, .statusGreen) }
-        return (text, isQuietError ? Color.textMuted(colorScheme) : .statusAmber)
+        return (text, model.errorIsNoLogin ? Color.textMuted(colorScheme) : .statusAmber)
     }
 
     @ViewBuilder
@@ -1126,9 +1108,9 @@ struct PopoverContentView: View {
             // After a later failure the last-good mini-cards stay, under the error.
             if let error = model.errorMessage {
                 Text(error)
-                    .font(.system(size: isQuietError ? 11 : 12))
+                    .font(.system(size: model.errorIsNoLogin ? 11 : 12))
                     .fixedSize(horizontal: false, vertical: true)
-                    .foregroundStyle(isQuietError ? Color.textMuted(colorScheme) : .statusAmber)
+                    .foregroundStyle(model.errorIsNoLogin ? Color.textMuted(colorScheme) : .statusAmber)
             }
             // No more full-width session row here — redundant with the hero ring.
             if !remainingWindows.isEmpty {
@@ -1149,14 +1131,12 @@ struct PopoverContentView: View {
     // MARK: Codex section
 
     private var codexStatus: (text: String, color: Color) {
-        switch model.codexSource {
-        case .live:
-            return ("live", .statusGreen)
-        case .localLog(let mtime):
-            return ("as of \(CodexFetcher.staleFormatter.string(from: mtime))", .statusAmber)
-        case nil:
-            return ("—", Color.textMuted(colorScheme))
-        }
+        guard let source = model.codexSource else { return ("—", Color.textMuted(colorScheme)) }
+        var failed = false
+        if case .localLog = source { failed = true }
+        let text = LimitsDisplay.status(lastSuccess: model.codexAsOf, failed: failed,
+                                        waiting: model.codexWindows.contains { $0.isExpired(model.now) }, now: model.now)
+        return (text, text == "live" ? .statusGreen : .statusAmber)
     }
 
     @ViewBuilder
@@ -1314,7 +1294,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
 
         // ponytail: env-only, screenshot-automation hook — not a user preference, so no UI for it.
         let initialTab: PopoverContentView.Tab = ProcessInfo.processInfo.environment["TOKENBURN_DEBUG_TAB"] == "insights" ? .insights : .limits
-        hostingView = NSHostingView(rootView: PopoverContentView(model: model, initialTab: initialTab))
+        hostingView = NSHostingView(rootView: PopoverContentView(model: model, initialTab: initialTab) { [weak self] in
+            DispatchQueue.main.async { if self?.panel.isVisible == true { self?.fitPanel() } }
+        })
         hostingView.translatesAutoresizingMaskIntoConstraints = false
 
         if #available(macOS 26, *) {
@@ -1358,7 +1340,6 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     private func observeGaugeChanges() {
         withObservationTracking {
             _ = model.gaugeImage
-            _ = model.menuBarTitle
         } onChange: { [weak self] in
             Task { @MainActor in
                 self?.updateStatusButton()
@@ -1369,28 +1350,29 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
 
     private func updateStatusButton() {
         guard let button = statusItem.button else { return }
-        if let image = model.gaugeImage {
-            button.image = image
-            button.title = ""
-        } else {
-            button.image = nil
-            button.title = model.menuBarTitle
-        }
+        // No limits at all (nothing to gauge): a plain flame, tinted by the menu bar.
+        button.image = model.gaugeImage ?? NSImage(systemSymbolName: "flame", accessibilityDescription: "TokenBurn")
     }
 
     @objc private func statusItemClicked() {
         if panel.isVisible { hidePanel() } else { showPanel() }
     }
 
-    private func showPanel() {
+    /// Sizes the panel to its content, hung under the menu bar icon and no taller than the screen.
+    private func fitPanel() {
         guard let button = statusItem.button, let buttonWindow = button.window else { return }
         let buttonFrame = buttonWindow.convertToScreen(button.frame)
+        let top = buttonFrame.minY - 4
+        let floor = (buttonWindow.screen ?? NSScreen.main)?.visibleFrame.minY ?? 0
 
         let fitting = hostingView.fittingSize
         let width = max(fitting.width, 360)
-        let height = fitting.height
-        panel.setContentSize(NSSize(width: width, height: height))
-        panel.setFrameOrigin(NSPoint(x: buttonFrame.midX - width / 2, y: buttonFrame.minY - height - 4))
+        let height = min(fitting.height, top - floor - 4)
+        panel.setFrame(NSRect(x: buttonFrame.midX - width / 2, y: top - height, width: width, height: height), display: true)
+    }
+
+    private func showPanel() {
+        fitPanel()
 
         panel.makeKeyAndOrderFront(nil)
         Task { await model.refreshOnPopoverOpen() }

@@ -101,15 +101,34 @@ if CommandLine.arguments.contains("--selftest") {
     func snap(_ windows: [UsageWindow], asOf: Date?) -> [String: Any] {
         let data = SnapshotStore.payload(claudePlan: nil, codexPlan: nil, claudeWindows: windows,
                                          codexWindows: [CodexWindow(id: "Weekly", label: "Weekly", usedPercent: 50, resetsAt: now.addingTimeInterval(-60))],
-                                         costTodayClaude: 1, costTodayCodex: nil, limitsAsOf: asOf, samples: [], now: now)!
+                                         costTodayClaude: 1, costTodayCodex: nil,
+                                         claudeAsOf: asOf, codexAsOf: now, samples: [], previous: nil, now: now)!
         return try! JSONSerialization.jsonObject(with: data) as! [String: Any]
     }
     let snapIso = ISO8601DateFormatter()
     let old1 = snap([window("session", 83, -60), window("weekly_all", 20, 86400)], asOf: hourAgo)
     check("snapshot is stamped with the last success, not now", old1["generatedAt"] as? String == snapIso.string(from: hourAgo))
-    check("snapshot leaves out windows past their reset",
-          (old1["claude"] as? [[String: Any]])?.map { $0["id"] as? String } == ["weekly_all"] && (old1["codex"] as? [Any])?.isEmpty == true)
-    check("snapshot with no successful fetch is never fresh", snap([], asOf: nil)["generatedAt"] as? String == "1970-01-01T00:00:00Z")
+    check("snapshot keeps a window past its reset, without its percentage",
+          (old1["claude"] as? [[String: Any]])?.map { $0["usedPct"] as? Double } == [nil, 20]
+          && (old1["codex"] as? [[String: Any]])?.map { $0["usedPct"] == nil } == [true])
+    check("snapshot carries each tool's own time",
+          old1["claudeAsOf"] as? String == snapIso.string(from: hourAgo) && old1["codexAsOf"] as? String == snapIso.string(from: now))
+    func offline(cost: Double, previous: Data?, at time: Date) -> (data: Data, json: [String: Any]) {
+        let d = SnapshotStore.payload(claudePlan: nil, codexPlan: nil, claudeWindows: [], codexWindows: [], costTodayClaude: cost,
+                                      costTodayCodex: nil, claudeAsOf: nil, codexAsOf: nil, samples: [], previous: previous, now: time)!
+        return (d, try! JSONSerialization.jsonObject(with: d) as! [String: Any])
+    }
+    check("snapshot with no successful fetch is never fresh", offline(cost: 1, previous: nil, at: now).json["generatedAt"] as? String == "1970-01-01T00:00:00Z")
+    let good = SnapshotStore.payload(claudePlan: "max", codexPlan: nil, claudeWindows: [window("session", 40, 600), window("weekly_all", 20, 86400)],
+                                     codexWindows: [], costTodayClaude: 1, costTodayCodex: nil, claudeAsOf: hourAgo, codexAsOf: nil,
+                                     samples: [], previous: nil, now: now)
+    let kept = offline(cost: 7, previous: good, at: now.addingTimeInterval(1200)).json
+    let keptWindows = kept["claude"] as? [[String: Any]] ?? []
+    check("a failed launch keeps the last limits under their own time, with today's cost updated",
+          keptWindows.count == 2 && keptWindows.first?["usedPct"] == nil && keptWindows.last?["usedPct"] as? Double == 20
+          && kept["claudeAsOf"] as? String == snapIso.string(from: hourAgo) && kept["generatedAt"] as? String == snapIso.string(from: hourAgo)
+          && (kept["costTodayUSD"] as? [String: Any])?["claude"] as? Double == 7)
+    check("kept limits are dropped after a day", (offline(cost: 1, previous: good, at: now.addingTimeInterval(90000)).json["claude"] as? [Any])?.isEmpty == true)
 
     func costs(_ claude: Double?, _ codex: Double?, _ a: String?, _ b: String?) -> CostSummary {
         CostSummary(claude: claude, codex: codex, unpriced: [:], firstDay: [a, b].compactMap { $0 }.min(), claudeFirstDay: a, codexFirstDay: b)
@@ -120,10 +139,45 @@ if CommandLine.arguments.contains("--selftest") {
     check("same start date, or a 30D range: one line",
           breakdownText(costs(1, 2, "2026-08-03", "2026-08-03"), range: .all) == "Claude $1 · Codex $2"
           && breakdownText(costs(1, 2, "2026-11-27", "2026-08-03"), range: .last30) == "Claude $1 · Codex $2")
-    check("missing login is quiet only for a Codex-only user",
-          LimitsDisplay.isQuietLoginError(noLogin: true, cost: costs(nil, 2, nil, nil), hasCodexLimits: false)
-          && !LimitsDisplay.isQuietLoginError(noLogin: true, cost: costs(1, 2, nil, nil), hasCodexLimits: true)
-          && !LimitsDisplay.isQuietLoginError(noLogin: true, cost: costs(nil, nil, nil, nil), hasCodexLimits: false))
+    // Headline source: Claude when it has limits, else the most-used Codex window.
+    let cx = [CodexWindow(id: "Session (5h)", label: "Session (5h)", usedPercent: 20, resetsAt: now.addingTimeInterval(3600)),
+              CodexWindow(id: "Weekly", label: "Weekly", usedPercent: 60, resetsAt: now.addingTimeInterval(86400))]
+    let codexHead = LimitsDisplay.headline([], claudeAsOf: nil, codex: cx, codexAsOf: hourAgo, now: now)
+    check("no Claude limits: most-used Codex window, its label and its age",
+          codexHead.window?.label == "Codex · weekly" && codexHead.asOf == hourAgo && codexHead.window?.isSession == false)
+    check("Claude limits win over Codex",
+          LimitsDisplay.headline([window("session", 5, 3600)], claudeAsOf: now, codex: cx, codexAsOf: hourAgo, now: now).window?.id == "session")
+    check("no limits at all: no headline", LimitsDisplay.headline([], claudeAsOf: nil, codex: [], codexAsOf: nil, now: now).window == nil)
+    check("live needs a success within 15 minutes and no window waiting",
+          LimitsDisplay.status(lastSuccess: now.addingTimeInterval(-16 * 60), failed: false, now: now).hasPrefix("as of ")
+          && LimitsDisplay.status(lastSuccess: now, failed: false, waiting: true, now: now).hasPrefix("as of "))
+
+    let soon = now.addingTimeInterval(100), later = now.addingTimeInterval(9000)
+    func nextReset(_ resets: [Date?], done: Date?) -> Date? { LimitsDisplay.resetToRefresh(resets, done: done, now: now) }
+    check("extra refresh targets the soonest reset", nextReset([later, nil, soon], done: nil) == soon)
+    check("never twice for one reset, even with a jittered timestamp", nextReset([soon.addingTimeInterval(0.4), later], done: soon) == later)
+    check("a reset long past gets no extra refresh", nextReset([now.addingTimeInterval(-31)], done: nil) == nil)
+    check("a rate-limit retry lands on the first timer tick after the backoff",
+          LimitsDisplay.nextTry(backoffUntil: now.addingTimeInterval(601), nextTick: now.addingTimeInterval(300), interval: 300) == now.addingTimeInterval(900)
+          && LimitsDisplay.nextTry(backoffUntil: now.addingTimeInterval(100), nextTick: now.addingTimeInterval(300), interval: 300) == now.addingTimeInterval(300))
+
+    func creds(_ expiresIn: TimeInterval) -> Data {
+        try! JSONSerialization.data(withJSONObject: ["claudeAiOauth": ["accessToken": "t", "expiresAt": (now.timeIntervalSince1970 + expiresIn) * 1000]])
+    }
+    func login(_ keychain: Data?, _ file: Data?) -> String {
+        do { return try UsageFetcher.resolveToken(keychain: keychain, file: file, now: now).source }
+        catch { return (error as! UsageError).message }
+    }
+    check("no credentials says no subscription login", login(nil, Data("{}".utf8)) == UsageError.noToken.message
+          && UsageError.noToken.message.hasPrefix("No Claude subscription login found."))
+    check("expired credentials say expired", login(creds(-60), nil) == UsageError.expiredToken.message
+          && UsageError.expiredToken.message.hasPrefix("Claude login expired."))
+    check("an expired keychain login falls back to a good file", login(creds(-60), creds(60)) == "file")
+
+    check("chart bars never overflow", [1, 7, 30, 61, 104, 520, 2000].allSatisfy { n in
+        let l = barLayout(width: 328, count: n)
+        return l.bar > 0 && l.gap >= 0 && l.bar * Double(n) + l.gap * Double(n - 1) <= 328.001
+    })
 
     // Cost accuracy — fixtures in a temp folder only, never real logs.
     let tmp = FileManager.default.temporaryDirectory.appendingPathComponent("tokenburn-selftest-\(UUID().uuidString)")
@@ -265,6 +319,12 @@ if CommandLine.arguments.contains("--selftest") {
     typealias MT = CodexCostScanner.ModelTokens
     let bars = [MT(model: "a", tokens: 10, usd: 8, unpriced: 0), MT(model: "b", tokens: 1000, usd: 2, unpriced: 0)]
     check("bar length follows dollars, not tokens", bars.map { $0.barFraction(in: bars) } == [1, 0.25])
+
+    write("linked/real/a.jsonl", Data("{}".utf8))
+    try? FileManager.default.createSymbolicLink(at: tmp.appendingPathComponent("linked/sessions"),
+                                                withDestinationURL: tmp.appendingPathComponent("linked/real"))
+    check("newest Codex session is found through a symlinked folder",
+          CodexFetcher.newestSessionFile(under: tmp.appendingPathComponent("linked/sessions"))?.lastPathComponent == "a.jsonl")
 
     try? FileManager.default.removeItem(at: tmp)
     exit(failures == 0 ? 0 : 1)
