@@ -978,7 +978,7 @@ struct PopoverContentView: View {
                     RangePill(title: r.label, isActive: heroRange == r) { heroRange = r }
                 }
             }
-            let today = (model.todayCostUSD ?? 0) + (model.codexTodayCostUSD ?? 0)
+            let today = (model.todayCostUSD ?? 0).rounded() + (model.codexTodayCostUSD ?? 0).rounded()
             if today > 0 {
                 Text("today \(dollars(today))")
                     .font(.system(size: 11))
@@ -1173,7 +1173,7 @@ struct PopoverContentView: View {
                 // (weekly) window — spans the full panel width instead of sitting half-width
                 // and alone in a 2-col grid. 2+ windows keep the 2-col grid.
                 if model.codexWindows.isEmpty {
-                    Text("No Codex limit data yet. Use Codex once to load it.")
+                    Text("No Codex limit data. Limits need a ChatGPT sign-in in Codex; API-key use shows cost only.")
                         .font(.system(size: 11))
                         .fixedSize(horizontal: false, vertical: true)
                         .foregroundStyle(Color.textMuted(colorScheme))

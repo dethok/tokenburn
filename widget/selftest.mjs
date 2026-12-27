@@ -106,13 +106,14 @@ const weeklyOnly = { ...base, claude: base.claude.slice(1) };
 const expired = { ...base, claude: [{ ...base.claude[0], usedPct: 83, resetsAt: new Date(now - 60e3).toISOString() }], codex: [] };
 for (const [name, status, note] of [
   ["not connected", JSON.parse(bare), "not connected"],
-  ["weekly only", weeklyOnly, "no session data"],
   ["expired session", expired, "reset, waiting for update"],
 ]) {
   const t = await texts(status, "small");
   assert.ok(t.includes("—") && t.includes(note), `${name}: shows — and "${note}"`);
   assert.ok(!t.some((s) => /^\d+$|%/.test(s)), `${name}: no percentage, got ${t.join(" | ")}`);
 }
+const weekly = await texts(weeklyOnly, "small");
+assert.ok(weekly.includes("61") && weekly.some((s) => s.startsWith("Weekly")), `weekly only: the most-used Claude window under its own name, got ${weekly.join(" | ")}`);
 const never = await texts({ ...JSON.parse(bare), generatedAt: "1970-01-01T00:00:00Z" }, "medium");
 assert.ok(!never.some((s) => s.startsWith("stale")), "never fetched: no giant stale age");
 assert.ok((await texts(base, "small")).includes("9"), "fresh session still shows its number");

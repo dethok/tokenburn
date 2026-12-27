@@ -67,6 +67,7 @@ enum CodexFetcher {
         switch minutes {
         case 300: label = "Session (5h)"
         case 10080: label = "Weekly"
+        case let m where m > 0 && m % 1440 == 0: label = "\(m / 1440) days"
         default: label = "Window \(minutes)m"
         }
         var resets: Date?

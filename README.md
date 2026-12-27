@@ -35,26 +35,28 @@ This builds the app and installs it to `~/Applications/TokenBurn.app`. Launch it
 - Installing needs macOS 15.6 or later with Swift 6.2, because it builds from source. Swift 6.2 comes with Xcode 26 or Command Line Tools 26 (`xcode-select --install`).
 - macOS 26+ gets the Liquid Glass panel; macOS 15 gets a dark `NSVisualEffectView` panel. It has not been run on 15 yet, so [file an issue](https://github.com/dethok/tokenburn/issues) if something looks off.
 - For Claude limits: a Claude subscription login through Claude Code. API-key users get cost estimates but no limits.
-- Codex CLI login is optional, for Codex limits.
+- For Codex limits (optional): Codex signed in with ChatGPT. Codex API-key users get cost estimates but no limits.
 
 ## What the menu bar shows
 
 - A number: the percentage used of your Claude session limit (or your most-used limit when there is no session window). Without a Claude login it is your most-used Codex limit. It dims when the figure is more than 15 minutes old.
-- "—": no current figure, for example right after a reset or when a fetch failed.
+- "—": no current figure, for example right after a reset or when the first fetch failed. If a later fetch fails, the last number stays and dims.
 - A flame: no limits to show (no Claude subscription login and no Codex limit data).
 
 ## Upgrading
 
-1. `brew upgrade tokenburn`
+1. `brew trust dethok/tap` (once; Homebrew now asks for this), then `brew update && brew upgrade tokenburn`. For a manual build: `git pull && bash build.sh`.
 2. Quit TokenBurn and open it again.
 3. If you use the iPhone widget, copy the widget script again (see below).
 4. Check that Launch at Login is still ticked.
+
+Costs will differ from 1.0.0, which used some wrong prices and counted some requests twice.
 
 ## Uninstalling
 
 1. Untick Launch at Login, then quit TokenBurn.
 2. `brew uninstall tokenburn`, and remove `/Applications/TokenBurn.app` if you linked it. For a manual build, delete `~/Applications/TokenBurn.app`.
-3. Optional: delete its data folder, `~/Library/Application Support/TokenBurn`.
+3. Optional: delete its data folder, `~/Library/Application Support/TokenBurn` (1.0.0 used `ClaudeUsage` in the same place), and `tokenburn-status.json` in iCloud Drive → Scriptable if you used the widget.
 
 ## How cost is calculated
 
@@ -76,7 +78,7 @@ launchctl setenv CLAUDE_CONFIG_DIR /path/to/claude-config
 launchctl setenv CODEX_HOME /path/to/codex-home
 ```
 
-This lasts until you restart your Mac, so run it again after a reboot.
+Use exactly the same text as in your shell profile, including any trailing slash: Claude Code names its saved login after it. This lasts until you restart your Mac, so run it again after a reboot.
 
 ## Privacy
 

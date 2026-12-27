@@ -164,6 +164,8 @@ if CommandLine.arguments.contains("--selftest") {
     }
     check("live Codex reads the account's windows, not an additional weekly one",
           parsesTo("{\"plan_type\":\"plus\",\(extraLimits),\"rate_limit\":{\"primary_window\":\(liveWindow(10, 18000)),\"secondary_window\":\(liveWindow(20, 604800))}}", [10, 20]))
+    let monthly = try! JSONSerialization.jsonObject(with: Data("{\"rate_limit\":{\"primary_window\":\(liveWindow(5, 2592000))}}".utf8))
+    check("a 30-day Codex window has a readable name", CodexFetcher.parseLive(monthly).map(\.label) == ["30 days"])
     check("unfamiliar live schema: fixed order, additional limits skipped",
           parsesTo("{\(extraLimits),\"b\":\(liveWindow(2, 604800)),\"a\":\(liveWindow(1, 604800))}", [1]))
 

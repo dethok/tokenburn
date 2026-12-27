@@ -16,7 +16,7 @@ Run the app's offline self-check any time: `.build/release/TokenBurn --selftest`
 
 ## Two-OS support policy
 
-TokenBurn supports **macOS 14+**. There are two visual paths, picked automatically at runtime:
+TokenBurn targets **macOS 14+**; building it needs macOS 15.6 or later. There are two visual paths, picked automatically at runtime:
 
 - **macOS 26+**: full Liquid Glass treatment.
 - **macOS 14–25**: `NSVisualEffectView` (`.hudWindow`, dark) fallback — same dark HUD panel look,

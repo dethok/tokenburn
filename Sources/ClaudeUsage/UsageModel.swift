@@ -157,6 +157,8 @@ enum UsageFetcher {
         process.standardError = FileHandle.nullDevice
         do {
             try process.run()
+            // An unanswered keychain prompt must not hold up Codex and the cost scan for good.
+            DispatchQueue.global().asyncAfter(deadline: .now() + 60) { if process.isRunning { process.terminate() } }
             let data = outPipe.fileHandleForReading.readDataToEndOfFile()   // before waiting: a full pipe blocks the child
             process.waitUntilExit()
             return process.terminationStatus == 0 ? data : nil

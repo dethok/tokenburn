@@ -64,18 +64,18 @@ function ageMin(status, tool) {
   return (Date.now() - Date.parse(status[`${tool}AsOf`] || status.generatedAt)) / 60000;
 }
 
-// The hero ring shows Claude's session; with no Claude limits at all, the most-used
-// Codex window (still running ones first), as the Mac does.
+// The hero ring shows Claude's session. Without one it is the most-used Claude window, and with
+// no Claude limits at all the most-used Codex window (still running ones first), as the Mac does.
 function heroOf(status) {
   const claude = status.claude || [];
   const codex = status.codex || [];
-  if (claude.length || !codex.length) {
-    return { tool: "claude", win: pick(claude, /session|five_hour/i), windowMs: SESSION_MS };
-  }
-  const running = codex.filter((w) => !isExpired(w));
-  const win = (running.length ? running : codex).reduce((a, b) => (b.usedPct > a.usedPct ? b : a));
+  const session = pick(claude, /session|five_hour/i);
+  if (session || !(claude.length || codex.length)) return { tool: "claude", win: session, windowMs: SESSION_MS };
+  const tool = claude.length ? "claude" : "codex";
+  const running = status[tool].filter((w) => !isExpired(w));
+  const win = (running.length ? running : status[tool]).reduce((a, b) => (b.usedPct > a.usedPct ? b : a));
   const windowMs = /week/i.test(win.label) ? WEEK_MS : /session/i.test(win.label) ? SESSION_MS : null;
-  return { tool: "codex", win, windowMs, label: `Codex · ${win.label.toLowerCase()}` };
+  return { tool, win, windowMs, label: tool === "codex" ? `Codex · ${win.label.toLowerCase()}` : win.label };
 }
 
 // The Mac's pace words and thresholds.
@@ -342,7 +342,7 @@ function sessionColumn(col, status, ringSize) {
   if (used == null) {
     const why = expired
       ? "reset, waiting for update"
-      : (status[tool] || []).length ? "no session data" : "not connected";
+      : "not connected";
     const t = col.addText(why);
     t.font = Font.systemFont(9.5);
     t.textColor = GRAY;
