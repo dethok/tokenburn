@@ -356,7 +356,7 @@ enum CostScanner {
         return grouped
     }
 
-    private static func weekKey(for day: String, calendar: Calendar) -> String {
+    static func weekKey(for day: String, calendar: Calendar) -> String {
         guard let date = dayFormatter.date(from: day) else { return day }
         let comps = calendar.dateComponents([.yearForWeekOfYear, .weekOfYear], from: date)
         return String(format: "%04d-W%02d", comps.yearForWeekOfYear ?? 0, comps.weekOfYear ?? 0)

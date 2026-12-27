@@ -6,7 +6,7 @@ import assert from "node:assert";
 
 const src = readFileSync(new URL("./TokenBurn.js", import.meta.url), "utf8");
 
-function makeStubs(fileContent) {
+function makeStubs(fileContent, seen) {
   let setWidgetCalled = false;
   const el = () => ({
     font: null, textColor: null, size: null, cornerRadius: 0,
@@ -15,7 +15,7 @@ function makeStubs(fileContent) {
     centerAlignContent() {}, bottomAlignContent() {},
     setPadding() {},
     addStack() { return el(); },
-    addText() { return el(); },
+    addText(s) { seen.push(s); return el(); },
     addDate() { return el(); },
     addImage() { return el(); },
     addSpacer() { return el(); },
@@ -52,15 +52,15 @@ function makeStubs(fileContent) {
       setLineWidth() {} setStrokeColor() {} strokeEllipse() {}
       setFont() {} setTextColor() {} setTextAlignedCenter() {} setTextAlignedLeft() {}
       setFillColor() {} fillPath() {} fillRect() {}
-      drawTextInRect() {} addPath() {} strokePath() {}
+      drawTextInRect(s) { seen.push(s); } addPath() {} strokePath() {}
       getImage() { return {}; }
     },
   };
   return { stubs, wasSet: () => setWidgetCalled };
 }
 
-async function run(fileContent, family) {
-  const { stubs, wasSet } = makeStubs(fileContent);
+async function run(fileContent, family, seen = []) {
+  const { stubs, wasSet } = makeStubs(fileContent, seen);
   stubs.config.widgetFamily = family;
   const fn = new Function(...Object.keys(stubs), `return (async () => { ${src} })()`);
   await fn(...Object.values(stubs));
@@ -94,4 +94,26 @@ assert.ok(await run(stale, "medium"), "stale renders");
 assert.ok(await run(bare, "medium"), "empty windows renders");
 assert.ok(await run(null, "medium"), "missing file → setup widget");
 assert.ok(await run("not json{", "medium"), "corrupt file → setup widget");
-console.log("selftest: 6/6 OK");
+
+// No session data must never read as 0%.
+async function texts(status, family) {
+  const seen = [];
+  await run(JSON.stringify(status), family, seen);
+  return seen;
+}
+const base = JSON.parse(fresh);
+const weeklyOnly = { ...base, claude: base.claude.slice(1) };
+const expired = { ...base, claude: [{ ...base.claude[0], usedPct: 83, resetsAt: new Date(now - 60e3).toISOString() }], codex: [] };
+for (const [name, status, note] of [
+  ["not connected", JSON.parse(bare), "not connected"],
+  ["weekly only", weeklyOnly, "no session data"],
+  ["expired session", expired, "reset, waiting for update"],
+]) {
+  const t = await texts(status, "small");
+  assert.ok(t.includes("—") && t.includes(note), `${name}: shows — and "${note}"`);
+  assert.ok(!t.some((s) => /^\d+$|%/.test(s)), `${name}: no percentage, got ${t.join(" | ")}`);
+}
+const never = await texts({ ...JSON.parse(bare), generatedAt: "1970-01-01T00:00:00Z" }, "medium");
+assert.ok(!never.some((s) => s.startsWith("stale")), "never fetched: no giant stale age");
+assert.ok((await texts(base, "small")).includes("9"), "fresh session still shows its number");
+console.log("selftest: 11/11 OK");

@@ -6,8 +6,9 @@ struct CodexWindow: Identifiable {
     let id: String
     let label: String
     let usedPercent: Double
-    /// nil when resets_at is absent or already in the past — UI shows "—".
+    /// nil when resets_at is absent. May be in the past (old log): the UI then shows "—".
     let resetsAt: Date?
+    func isExpired(_ now: Date) -> Bool { resetsAt.map { $0 <= now } ?? false }
 }
 
 struct CodexUsage {
@@ -85,10 +86,9 @@ enum CodexFetcher {
         }
         var resets: Date?
         if let epoch = effectiveResetsAtRaw(dict) as? NSNumber {
-            let d = Date(timeIntervalSince1970: epoch.doubleValue)
-            resets = d > Date() ? d : nil
-        } else if let iso = effectiveResetsAtRaw(dict) as? String, let d = UsageFetcher.parseDate(iso) {
-            resets = d > Date() ? d : nil
+            resets = Date(timeIntervalSince1970: epoch.doubleValue)
+        } else if let iso = effectiveResetsAtRaw(dict) as? String {
+            resets = UsageFetcher.parseDate(iso)
         }
         return CodexWindow(id: label, label: label, usedPercent: pct.doubleValue, resetsAt: resets)
     }

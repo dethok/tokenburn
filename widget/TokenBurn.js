@@ -54,6 +54,11 @@ function elapsedFrac(win, windowMs) {
   return f > 0 && f <= 1 ? f : null;
 }
 
+// Its reset has passed: the percentage belongs to a window that no longer exists.
+function isExpired(win) {
+  return !!(win && win.resetsAt && Date.parse(win.resetsAt) <= Date.now());
+}
+
 // elapsed% of the window minus used% — positive = under pace, negative = over.
 function paceDelta(win, windowMs) {
   const f = elapsedFrac(win, windowMs);
@@ -110,7 +115,7 @@ function ringImage(sizePt, usedPct, accent, paceFrac) {
     ctx.strokePath();
   };
 
-  const frac = Math.max(0, Math.min(1, usedPct / 100));
+  const frac = usedPct == null ? 0 : Math.max(0, Math.min(1, usedPct / 100));
   const pace = paceFrac != null ? Math.max(0, Math.min(1, paceFrac)) : null;
 
   // Pace zone: dashed grey arc from used → elapsed-time point (the circular
@@ -143,6 +148,13 @@ function ringImage(sizePt, usedPct, accent, paceFrac) {
   // fonts in one string, so the number is centered (nudged left to make room)
   // and the % drawn separately, smaller, just after it.
   const fs = s * 0.26;
+  if (usedPct == null) {
+    ctx.setFont(Font.boldSystemFont(fs));
+    ctx.setTextColor(GRAY);
+    ctx.setTextAlignedCenter();
+    ctx.drawTextInRect("—", new Rect(0, s * 0.32, s, fs * 1.2));
+    return ctx.getImage();
+  }
   const num = `${Math.round(usedPct)}`;
   ctx.setFont(Font.boldSystemFont(fs));
   ctx.setTextColor(Color.white());
@@ -211,12 +223,13 @@ function addBar(stack, usedFrac, width, paceFrac) {
 }
 
 function addFreshnessDot(stack, status) {
+  const hasLimits = (status.claude || []).length + (status.codex || []).length > 0;
   const ageMin = (Date.now() - Date.parse(status.generatedAt)) / 60000;
   const dot = stack.addStack();
   dot.size = new Size(6, 6);
   dot.cornerRadius = 3;
-  dot.backgroundColor = ageMin > 30 ? GRAY : GREEN;
-  if (ageMin > 30) {
+  dot.backgroundColor = !hasLimits || ageMin > 30 ? GRAY : GREEN;
+  if (hasLimits && ageMin > 30) {
     stack.addSpacer(3);
     const t = stack.addText(`stale ${Math.round(ageMin)}m`);
     t.font = Font.systemFont(8);
@@ -232,23 +245,25 @@ function addWindowRow(col, label, win, windowMs, barWidth) {
   l.font = Font.mediumSystemFont(11);
   l.textColor = Color.white();
   head.addSpacer();
-  const p = head.addText(`${Math.round(win.usedPct)}%`);
+  const expired = isExpired(win);
+  const p = head.addText(expired ? "—" : `${Math.round(win.usedPct)}%`);
   p.font = Font.boldSystemFont(12);
-  p.textColor = GREEN;
+  p.textColor = expired ? GRAY : GREEN;
 
   col.addSpacer(2);
-  addBar(col, win.usedPct / 100, barWidth, elapsedFrac(win, windowMs));
+  addBar(col, expired ? 0 : win.usedPct / 100, barWidth, elapsedFrac(win, windowMs));
   col.addSpacer(2);
 
   const sub = col.addStack();
   sub.centerAlignContent();
   const bits = [];
   const cd = fmtCountdown(win.resetsAt);
-  if (cd) bits.push(`resets ${cd}`);
+  if (expired) bits.push("reset, waiting for update");
+  else if (cd) bits.push(`resets ${cd}`);
   const s = sub.addText(bits.join(" · ") || " ");
   s.font = Font.systemFont(8.5);
   s.textColor = GRAY;
-  const pace = paceDelta(win, windowMs);
+  const pace = expired ? null : paceDelta(win, windowMs);
   if (pace != null) {
     sub.addSpacer(4);
     const pt = sub.addText(pace >= 0 ? `${pace}% under pace` : `${-pace}% over pace`);
@@ -258,6 +273,7 @@ function addWindowRow(col, label, win, windowMs, barWidth) {
 }
 
 function sessionPaceLine(session) {
+  if (session.usedPct >= 100) return { text: "limit reached", color: AMBER };
   const pace = paceDelta(session, SESSION_MS);
   if (pace == null) return null;
   if (pace >= 10) return { text: "✓ well within pace", color: GREEN_DIM };
@@ -290,13 +306,21 @@ function setupWidget() {
 
 function sessionColumn(col, status, ringSize) {
   const session = pick(status.claude, /session|five_hour/i);
-  const used = session ? session.usedPct : 0;
+  const expired = isExpired(session);
+  const used = session && !expired ? session.usedPct : null;
 
   const ring = col.addImage(ringImage(ringSize, used, GREEN, elapsedFrac(session, SESSION_MS)));
   ring.imageSize = new Size(ringSize, ringSize);
 
   col.addSpacer(4);
-  if (session) {
+  if (used == null) {
+    const why = expired
+      ? "reset, waiting for update"
+      : (status.claude || []).length ? "no session data" : "not connected";
+    const t = col.addText(why);
+    t.font = Font.systemFont(9.5);
+    t.textColor = GRAY;
+  } else {
     const left = Math.max(0, Math.min(100, Math.round(100 - session.usedPct)));
     const l1 = col.addText(
       session.resetsAt

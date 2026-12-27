@@ -20,11 +20,65 @@ enum UsageError: Error {
 
     var message: String {
         switch self {
-        case .noToken: return "No valid Claude login — open any Claude Code session"
+        case .noToken: return "No valid Claude login. Limits need a Claude subscription login through Claude Code (open a session to refresh it). Cost estimates work without it."
         case .network(let m): return "Usage fetch failed: \(m)"
         case .badResponse(let m): return "Usage fetch failed: \(m)"
         case .rateLimited: return "Rate limited — retrying shortly"
         }
+    }
+}
+
+// MARK: - Display rules (pure, covered by --selftest)
+
+extension UsageWindow {
+    var isSession: Bool { id == "session" || id == "five_hour" }
+    /// The reset has passed, so `utilization` belongs to a window that no longer exists.
+    func isExpired(_ now: Date) -> Bool { resetsAt.map { $0 <= now } ?? false }
+}
+
+enum PaceNote: Equatable { case limitReached, caps(Date), withinPace, none }
+
+enum LimitsDisplay {
+    /// Hero ring and menu bar gauge: the session window, else the most-used window still running.
+    static func headline(_ windows: [UsageWindow], now: Date) -> UsageWindow? {
+        func mostUsed(_ w: [UsageWindow]) -> UsageWindow? { w.max { $0.utilization < $1.utilization } }
+        return windows.first(where: \.isSession) ?? mostUsed(windows.filter { !$0.isExpired(now) }) ?? mostUsed(windows)
+    }
+
+    /// nil = show "—".
+    static func pct(_ w: UsageWindow?, now: Date) -> Int? {
+        guard let w, !w.isExpired(now) else { return nil }
+        return Int(w.utilization.rounded())
+    }
+
+    /// Pass no samples for anything but the session window.
+    static func paceNote(pct: Int, resetsAt: Date?, samples: [UsageSample], now: Date) -> PaceNote {
+        if pct >= 100 { return .limitReached }
+        guard let resetsAt, resetsAt > now else { return .none }
+        // This 5h window only, and recent enough for sessionETA to have a slope to judge.
+        let current = samples.filter { $0.ts >= resetsAt.addingTimeInterval(-5 * 3600) && now.timeIntervalSince($0.ts) <= 45 * 60 }
+        guard current.count >= 3 else { return .none }
+        if let eta = SampleStore.sessionETA(samples: current, now: now), shouldShowETA(eta, resetsAt: resetsAt) { return .caps(eta) }
+        return .withinPace
+    }
+
+    static func isGaugeStale(lastSuccess: Date?, now: Date) -> Bool {
+        lastSuccess.map { now.timeIntervalSince($0) > 15 * 60 } ?? true
+    }
+
+    /// Claude header note. `failed` = the latest attempt did not succeed.
+    static func status(lastSuccess: Date?, failed: Bool, now: Date) -> String {
+        guard let last = lastSuccess else { return "not connected" }
+        if !failed && !isGaugeStale(lastSuccess: last, now: now) { return "live" }
+        let f = DateFormatter()
+        f.dateFormat = Calendar.current.isDate(last, inSameDayAs: now) ? "HH:mm" : "d MMM HH:mm"
+        return "as of \(f.string(from: last))"
+    }
+
+    /// Codex-only user: a missing Claude login is expected, not a warning.
+    static func isQuietLoginError(noLogin: Bool, cost: CostSummary?, hasCodexLimits: Bool) -> Bool {
+        guard noLogin, let cost, cost.claude == nil else { return false }
+        return cost.codex != nil || hasCodexLimits
     }
 }
 
@@ -286,6 +340,8 @@ struct CostSummary {
     let codex: Double?
     let unpriced: [String: Int64]    // model -> tokens with no known price
     let firstDay: String?
+    var claudeFirstDay: String? = nil
+    var codexFirstDay: String? = nil
     var total: Double { (claude ?? 0) + (codex ?? 0) }
     var hasData: Bool { claude != nil || codex != nil }
 }
@@ -299,6 +355,8 @@ final class UsageModel {
     var lastFetchDate: Date?       // last SUCCESSFUL fetch — windows/hero data is retained as of this time
     var lastAttemptDate: Date?     // last attempt of any kind (success or failure), for the popover-open debounce
     var errorMessage: String?
+    var errorIsNoLogin = false
+    var now = Date()               // bumped by tick() so age/expiry-dependent views re-render
     var tokenSource: String = "keychain"
     var claudePlan: String?        // e.g. "max 20x" — from the same creds JSON as the token, retained on failure
     var backoffUntil: Date?        // 429 cooldown — automatic fetches are suppressed until this deadline
@@ -307,6 +365,7 @@ final class UsageModel {
     var codexWindows: [CodexWindow] = []
     var codexPlanType: String?
     var codexSource: CodexUsage.Source?
+    private var codexAsOf: Date?   // when the Codex numbers were true: live fetch time or log mtime
 
     var isCostComputing = false
     var todayCostUSD: Double?      // always day-granular (from the 7d range) — the "All" range may bucket by week
@@ -316,11 +375,11 @@ final class UsageModel {
     var insightsByRange: [InsightsRange: CostScanner.Insights] = [:]
     var codexInsightsByRange: [InsightsRange: CodexCostScanner.Insights] = [:]
 
-    var sessionETA: Date?                        // pace projection — nil unless the slope math validates
-    var sessionSparkline: [UsageSample] = []      // samples since the current 5h session window began
+    var samples: [UsageSample] = []               // pace history, for the session pace note
 
     var gaugeImage: NSImage?                      // rasterized menu-bar gauge — see updateGaugeImage()
-    private var lastRenderedGaugePct: Int?
+    private var lastRenderedGauge: String?
+    var menuBarIsDark = true { didSet { updateGaugeImage() } }   // the status button's appearance
 
     private var timer: Timer?
 
@@ -343,6 +402,7 @@ final class UsageModel {
     /// Popover-open trigger: skips if within the 429 backoff window, or if the last attempt
     /// (success or failure) was under 60s ago.
     func refreshOnPopoverOpen() async {
+        tick()
         guard !isInBackoff else { return }
         if let last = lastAttemptDate, Date().timeIntervalSince(last) < 60 { return }
         await refresh()
@@ -352,6 +412,7 @@ final class UsageModel {
     /// covers the popover's 60s debounce); the local cost scan always runs.
     private func refreshOnTimer() async {
         if !isInBackoff { await refresh() }
+        tick()   // staleness and resets move on even while fetches are backed off
         await refreshCost()
     }
 
@@ -379,13 +440,18 @@ final class UsageModel {
         todayCostUSD = claude[.last7].flatMap { $0.hasData ? $0.dailyLast30.last?.costUSD : nil }
         codexTodayCostUSD = codex[.last7].flatMap { $0.hasData ? $0.dailyLast30.last?.usd : nil }
         isCostComputing = false
+        writeSnapshot()
+    }
+
+    private func writeSnapshot() {
         SnapshotStore.write(
             claudePlan: claudePlan,
             codexPlan: codexPlanType,
             claudeWindows: windows,
             codexWindows: codexWindows,
             costTodayClaude: todayCostUSD,
-            costTodayCodex: codexTodayCostUSD
+            costTodayCodex: codexTodayCostUSD,
+            limitsAsOf: windows.isEmpty ? codexAsOf : lastFetchDate
         )
     }
 
@@ -396,55 +462,43 @@ final class UsageModel {
             claude: claude.hasData ? claude.rangeTotal : nil,
             codex: codex.hasData ? codex.rangeTotalUSD : nil,
             unpriced: claude.unpriced.merging(codex.unpriced, uniquingKeysWith: +),
-            firstDay: [claude.firstDay, codex.firstDay].compactMap { $0 }.min()
+            firstDay: [claude.firstDay, codex.firstDay].compactMap { $0 }.min(),
+            claudeFirstDay: claude.firstDay,
+            codexFirstDay: codex.firstDay
         )
     }
 
-    var worstUtilization: Int? {
-        windows.map { Int($0.utilization.rounded()) }.max()
-    }
+    var headlineWindow: UsageWindow? { LimitsDisplay.headline(windows, now: now) }
+    private var gaugePct: Int? { LimitsDisplay.pct(headlineWindow, now: now) }
 
-    var sessionUtilization: Int? {
-        windows.first { $0.id == "session" || $0.id == "five_hour" }.map { Int($0.utilization.rounded()) }
-    }
-
-    /// Menu bar gauge source: session (5h) window when available, else the worst window — matches
-    /// the hero ring's own fallback chain.
-    var gaugePct: Int? { sessionUtilization ?? worstUtilization }
-
-    private var minutesSinceSuccess: Double? {
-        guard let d = lastFetchDate else { return nil }
-        return Date().timeIntervalSince(d) / 60
-    }
-
-    /// Last success under 10 min ago — calm "live"/no-warning window, even if a later attempt failed.
-    var isRecentlySucceeded: Bool { (minutesSinceSuccess ?? .infinity) < 10 }
-    /// Last success 60+ min ago (or never) — beyond the "retrying" window, back to plain "stale".
-    var isStale: Bool { (minutesSinceSuccess ?? .infinity) >= 60 }
-    /// No successful fetch yet this app run — only case where the full error state should show.
-    var hasNeverSucceeded: Bool { lastFetchDate == nil }
-
-    /// Retained gaugePct survives fetch failures, so this only reads "!" pre-first-fetch; the ⚠
-    /// warning only appears once the last success itself is >10 min old.
+    /// Only shown when there is no gauge image, i.e. no limits loaded.
     var menuBarTitle: String {
         guard let pct = gaugePct else { return "✳ !" }
-        return "✳ \(pct)%" + (isRecentlySucceeded ? "" : " ⚠")
+        return "✳ \(pct)%"
+    }
+
+    private func tick() {
+        now = Date()
+        updateGaugeImage()
     }
 
     /// The status item can't reliably render a live SwiftUI Canvas/Shape view directly, so the
-    /// gauge is rasterized here instead and displayed as a plain NSImage. Cached on gaugePct
-    /// (session % when available, else worst) to avoid re-rendering when it hasn't changed.
+    /// gauge is rasterized here instead and displayed as a plain NSImage. Cached on what it draws
+    /// (%, dimmed, menu bar appearance) to avoid re-rendering when nothing changed.
     private func updateGaugeImage() {
-        guard let pct = gaugePct else {
+        guard !windows.isEmpty else {
             gaugeImage = nil
-            lastRenderedGaugePct = nil
+            lastRenderedGauge = nil
             return
         }
-        guard pct != lastRenderedGaugePct else { return }
-        lastRenderedGaugePct = pct
+        let pct = gaugePct
+        let stale = LimitsDisplay.isGaugeStale(lastSuccess: lastFetchDate, now: now)
+        let key = "\(String(describing: pct)) \(stale) \(menuBarIsDark)"
+        guard key != lastRenderedGauge else { return }
+        lastRenderedGauge = key
 
         let size = MenuBarGaugeView.canvasSize
-        let renderer = ImageRenderer(content: MenuBarGaugeView(worst: pct).frame(width: size, height: size))
+        let renderer = ImageRenderer(content: MenuBarGaugeView(worst: pct, onLight: !menuBarIsDark, stale: stale).frame(width: size, height: size))
         // scale=4 -> 64x64px raster (0.25pt snap grid, half the scale=2 floor) so the per-digit
         // offset tuning below can actually land sub-0.5pt. NSImage is still declared at `size`
         // (16x16pt) below, so the menu bar displays it at the same on-screen size either way.
@@ -477,33 +531,24 @@ final class UsageModel {
                 // A 200 that parses to zero windows is treated as a failure — keep last-good
                 // `windows` on screen rather than blanking the hero/section to nothing.
                 lastFetchOK = false
+                errorIsNoLogin = false
                 errorMessage = "Unexpected response schema"
                 EventLog.append(source: "claude", ok: false, detail: errorMessage ?? "")
             } else {
                 windows = parsed
                 lastFetchOK = true
                 errorMessage = nil
+                errorIsNoLogin = false
                 lastFetchDate = Date()
                 backoffUntil = nil
                 backoffStep = 0
-                if let samples = SampleStore.append(from: parsed) {
-                    sessionETA = SampleStore.sessionETA(samples: samples)
-                    if let session = parsed.first(where: { $0.id == "session" || $0.id == "five_hour" }),
-                       let resetsAt = session.resetsAt {
-                        let windowStart = resetsAt.addingTimeInterval(-5 * 3600)
-                        sessionSparkline = samples.filter { $0.ts >= windowStart }
-                    } else {
-                        sessionSparkline = []
-                    }
-                } else {
-                    sessionETA = nil
-                    sessionSparkline = []
-                }
+                samples = SampleStore.append(from: parsed) ?? []
                 EventLog.append(source: "claude", ok: true, detail: "\(parsed.count) windows")
             }
         } catch let e as UsageError {
             lastFetchOK = false
             errorMessage = e.message
+            if case .noToken = e { errorIsNoLogin = true } else { errorIsNoLogin = false }
             if case .rateLimited(let retryAfter) = e {
                 // ponytail: no reset here on purpose — a manually-triggered 429 still advances
                 // the same consecutive-failure step, it doesn't get a shorter "fresh" backoff.
@@ -513,6 +558,7 @@ final class UsageModel {
             EventLog.append(source: "claude", ok: false, detail: e.message)
         } catch {
             lastFetchOK = false
+            errorIsNoLogin = false
             errorMessage = error.localizedDescription
             EventLog.append(source: "claude", ok: false, detail: error.localizedDescription)
         }
@@ -520,21 +566,16 @@ final class UsageModel {
             codexWindows = usage.windows
             codexPlanType = usage.planType
             codexSource = usage.source
+            if case .localLog(let mtime) = usage.source { codexAsOf = mtime } else { codexAsOf = Date() }
             EventLog.append(source: "codex", ok: true, detail: "\(usage.windows.count) windows")
         } else {
             codexWindows = []
             codexPlanType = nil
             codexSource = nil
+            codexAsOf = nil
             EventLog.append(source: "codex", ok: false, detail: "no data")
         }
-        updateGaugeImage()
-        SnapshotStore.write(
-            claudePlan: claudePlan,
-            codexPlan: codexPlanType,
-            claudeWindows: windows,
-            codexWindows: codexWindows,
-            costTodayClaude: todayCostUSD,
-            costTodayCodex: codexTodayCostUSD
-        )
+        tick()
+        writeSnapshot()
     }
 }

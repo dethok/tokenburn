@@ -39,6 +39,24 @@ enum SnapshotStore {
         return e
     }()
 
+    /// generatedAt is when the limits were last true, not when the file was written (1970 = never).
+    /// Windows whose reset has passed are left out: their percentage is no longer real.
+    static func payload(claudePlan: String?, codexPlan: String?, claudeWindows: [UsageWindow], codexWindows: [CodexWindow],
+                        costTodayClaude: Double?, costTodayCodex: Double?, limitsAsOf: Date?,
+                        samples: [UsageSample], now: Date) -> Data? {
+        try? encoder.encode(WidgetSnapshot(
+            generatedAt: limitsAsOf ?? Date(timeIntervalSince1970: 0),
+            claudePlan: claudePlan,
+            codexPlan: codexPlan,
+            claude: claudeWindows.filter { !$0.isExpired(now) }
+                .map { SnapshotWindow(id: $0.id, label: $0.label, usedPct: $0.utilization, resetsAt: $0.resetsAt) },
+            codex: codexWindows.filter { !$0.isExpired(now) }
+                .map { SnapshotWindow(id: $0.id, label: $0.label, usedPct: $0.usedPercent, resetsAt: $0.resetsAt) },
+            costTodayUSD: SnapshotCost(claude: costTodayClaude, codex: costTodayCodex),
+            samples: samples
+        ))
+    }
+
     /// Called from the MainActor model at the end of each refresh cycle. Captures the already-
     /// fetched values synchronously, then does everything else (loading samples.json, encoding,
     /// disk I/O) inside a detached task so it never blocks the main thread.
@@ -48,23 +66,15 @@ enum SnapshotStore {
         claudeWindows: [UsageWindow],
         codexWindows: [CodexWindow],
         costTodayClaude: Double?,
-        costTodayCodex: Double?
+        costTodayCodex: Double?,
+        limitsAsOf: Date?
     ) {
-        let generatedAt = Date()
-        let claudeSnap = claudeWindows.map { SnapshotWindow(id: $0.id, label: $0.label, usedPct: $0.utilization, resetsAt: $0.resetsAt) }
-        let codexSnap = codexWindows.map { SnapshotWindow(id: $0.id, label: $0.label, usedPct: $0.usedPercent, resetsAt: $0.resetsAt) }
-
+        let now = Date()
         Task.detached(priority: .utility) {
-            let snapshot = WidgetSnapshot(
-                generatedAt: generatedAt,
-                claudePlan: claudePlan,
-                codexPlan: codexPlan,
-                claude: claudeSnap,
-                codex: codexSnap,
-                costTodayUSD: SnapshotCost(claude: costTodayClaude, codex: costTodayCodex),
-                samples: SampleStore.load()
-            )
-            guard let data = try? encoder.encode(snapshot) else { return }
+            guard let data = payload(claudePlan: claudePlan, codexPlan: codexPlan, claudeWindows: claudeWindows,
+                                     codexWindows: codexWindows, costTodayClaude: costTodayClaude,
+                                     costTodayCodex: costTodayCodex, limitsAsOf: limitsAsOf,
+                                     samples: SampleStore.load(), now: now) else { return }
             try? data.write(to: primaryURL, options: .atomic)
 
             var isDir: ObjCBool = false

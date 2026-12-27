@@ -8,10 +8,17 @@ A free, native macOS menu bar app for watching your Claude Code and Codex usage:
 
 ```
 brew tap dethok/tap
+brew trust dethok/tap
 brew install tokenburn
 ```
 
-This builds TokenBurn from source on your machine (no signed binary yet, so this avoids the Gatekeeper wall a downloaded `.app` would hit) and installs it into `~/Applications/TokenBurn.app`.
+Homebrew refuses formulae from a tap you haven't trusted, hence the `brew trust` line.
+
+This builds TokenBurn from source on your machine (there is no signed download yet). The app is put in `$(brew --prefix)/opt/tokenburn/TokenBurn.app`, and the `tokenburn` command starts it. It has no Dock icon; look in the menu bar. To have it show up in Launchpad and Spotlight, link it into Applications:
+
+```
+ln -s "$(brew --prefix)/opt/tokenburn/TokenBurn.app" /Applications/TokenBurn.app
+```
 
 ### Manual build (fallback)
 
@@ -25,14 +32,26 @@ This builds the app and installs it to `~/Applications/TokenBurn.app`. Launch it
 
 ## Requirements
 
-- macOS 14+. macOS 26+ gets the full Liquid Glass panel; macOS 14–25 gets the same dark HUD panel via an `NSVisualEffectView` fallback (visually equivalent, no Liquid Glass API involved). The macOS 14–25 path compiles clean but hasn't been runtime-verified on those OS versions yet — [file an issue](https://github.com/dethok/tokenburn/issues) if something looks off.
-- Xcode Command Line Tools (`xcode-select --install`)
-- An existing Claude Code login (for Claude usage data)
-- Codex CLI login is optional, for Codex usage data
+- To run: macOS 14+. macOS 26+ gets the Liquid Glass panel; 14 and 15 get a dark `NSVisualEffectView` panel instead. It has not been run on 14 or 15 yet, so [file an issue](https://github.com/dethok/tokenburn/issues) if something looks off.
+- To build (Homebrew and manual installs both build from source): Swift 6.2, which means Xcode 26 or Command Line Tools 26 (`xcode-select --install`). Those need macOS 15.6 or later.
+- For Claude limits: a Claude subscription login through Claude Code. API-key users get cost estimates but no limits.
+- Codex CLI login is optional, for Codex limits.
+
+## How cost is calculated
+
+- Token counts from your own Claude Code and Codex logs, multiplied by the official API prices (checked 27 December 2026).
+- Each request is counted once, even when the logs repeat it.
+- The total is Claude plus Codex.
+- Only logs still on disk count. Claude Code deletes them after 30 days by default (setting `cleanupPeriodDays`), so "All" rarely reaches further back for Claude.
+- Some background requests are never written to the logs, so the true figure is a little higher.
+- Models without a published price are shown as tokens, not dollars.
+- It is an estimate, not a bill.
 
 ## Privacy
 
-TokenBurn runs entirely on your machine. It talks only to `api.anthropic.com` and `chatgpt.com`, using your existing local Claude Code / Codex CLI logins — it never asks you to sign in separately. Cost calculations are computed locally by reading your own session logs (`~/.claude/projects/`, `~/.codex/sessions/`); nothing is uploaded anywhere. There is no telemetry, no analytics, and no third-party server in the loop.
+TokenBurn runs entirely on your machine. It talks only to `api.anthropic.com` and `chatgpt.com`, using your existing local Claude Code / Codex CLI logins — it never asks you to sign in separately. Cost calculations are computed locally by reading your own session logs (`~/.claude/projects/`, `~/.codex/sessions/`); your logs are never uploaded. There is no telemetry, no analytics, and no third-party server in the loop.
+
+Apart from those requests, the one thing that leaves your Mac is the iPhone widget snapshot, and only if Scriptable's iCloud folder exists on this Mac. In that case the app writes `tokenburn-status.json` into it, and iCloud Drive syncs it. It contains your plan names, limit percentages and reset times, today's cost estimate for Claude and Codex, the recent history of your usage percentages, and when the limits were last fetched. No tokens, logins, prompts or file names.
 
 TokenBurn uses the same undocumented usage endpoints the official Claude Code and Codex CLIs use internally. These aren't a published, stable API — they can change or break without notice.
 
@@ -46,7 +65,7 @@ TokenBurn uses the same undocumented usage endpoints the official Claude Code an
 
 A home-screen widget mirroring the app's Limits view: a session ring with pace zone, plus weekly/per-model and Codex bars with pace deltas.
 
-It works via [Scriptable](https://scriptable.app), a free iOS app. On each refresh, the Mac app writes a small snapshot JSON into Scriptable's iCloud folder; Scriptable reads that file and renders the widget. The phone never contacts any API and no data leaves your own iCloud — it's the same numbers already on your Mac, just synced over iCloud Drive.
+It works via [Scriptable](https://scriptable.app), a free iOS app. On each refresh, the Mac app writes a small snapshot JSON into Scriptable's iCloud folder; Scriptable reads that file and renders the widget. The phone never contacts any API; it only reads that file from your own iCloud Drive (see Privacy for what is in it).
 
 **Setup:**
 

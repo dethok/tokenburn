@@ -169,7 +169,17 @@ enum CodexCostScanner {
     // MARK: - Insights
 
     struct DayTokens: Identifiable { var id: String { day }; let day: String; let tokens: Int64; let usd: Double }
-    struct ModelTokens: Identifiable { var id: String { model }; let model: String; let tokens: Int64; let usd: Double; let unpriced: Int64 }
+    struct ModelTokens: Identifiable {
+        var id: String { model }; let model: String; let tokens: Int64; let usd: Double; let unpriced: Int64
+        var showsTokens: Bool { usd == 0 && unpriced > 0 }   // no price: the row is labelled in tokens
+
+        /// Bar length in the same unit as the row's label.
+        func barFraction(in models: [ModelTokens]) -> Double {
+            if showsTokens { return Double(tokens) / Double(max(models.map(\.tokens).max() ?? 0, 1)) }
+            let top = models.map(\.usd).max() ?? 0
+            return top > 0 ? usd / top : 0
+        }
+    }
 
     struct Insights {
         let dailyLast30: [DayTokens]
@@ -199,15 +209,26 @@ enum CodexCostScanner {
             }
         }
 
+        // Same rule as the Claude chart: All goes weekly past a 60-day span.
+        var chart = days
         let chartKeys: [String]
         switch range {
         case .last7: chartKeys = LogReader.lastNDayKeys(7)
         case .last30: chartKeys = LogReader.lastNDayKeys(30)
-        case .all: chartKeys = days.keys.sorted()
+        case .all:
+            let calendar = Calendar.current
+            let span = days.keys.min().flatMap(CostScanner.dayFormatter.date(from:))
+                .flatMap { calendar.dateComponents([.day], from: $0, to: Date()).day } ?? 0
+            if span > 60 {
+                chart = [:]
+                for (day, b) in days { add(b, to: &chart[CostScanner.weekKey(for: day, calendar: calendar), default: Bucket()]) }
+            }
+            chartKeys = chart.keys.sorted()
         }
 
         let sorted = models.map { ModelTokens(model: $0.key, tokens: $0.value.tokens, usd: $0.value.usd, unpriced: $0.value.unpriced) }
-            .sorted { ($0.usd, $0.tokens) > ($1.usd, $1.tokens) }
+            // Priced by dollars, then unpriced by tokens.
+            .sorted { $0.showsTokens != $1.showsTokens ? $1.showsTokens : ($0.usd, $0.tokens) > ($1.usd, $1.tokens) }
         var byModel = Array(sorted.prefix(4))
         let rest = sorted.dropFirst(4)
         if !rest.isEmpty {
@@ -216,7 +237,7 @@ enum CodexCostScanner {
         }
 
         return Insights(
-            dailyLast30: chartKeys.map { DayTokens(day: $0, tokens: days[$0]?.tokens ?? 0, usd: days[$0]?.usd ?? 0) },
+            dailyLast30: chartKeys.map { DayTokens(day: $0, tokens: chart[$0]?.tokens ?? 0, usd: chart[$0]?.usd ?? 0) },
             byModel: byModel,
             rangeTotalUSD: models.values.reduce(0) { $0 + $1.usd },
             unpriced: models.compactMapValues { $0.unpriced > 0 ? $0.unpriced : nil },

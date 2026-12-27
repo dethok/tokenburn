@@ -127,6 +127,7 @@ func preciseResetLine(_ resetsAt: Date?) -> String {
     guard let resetsAt else { return "" }
     let remaining = resetsAt.timeIntervalSinceNow
     guard remaining > 0 else { return "resets \(hhmmFormatter.string(from: resetsAt))" }
+    if remaining >= 24 * 3600 { return resetLine(for: resetsAt) }   // a weekly hero needs the day
     let h = Int(remaining / 3600)
     let m = Int(remaining.truncatingRemainder(dividingBy: 3600) / 60)
     return "resets \(hhmmFormatter.string(from: resetsAt)) · in \(h)h \(m)m"
@@ -293,17 +294,17 @@ private struct BarView: View {
 /// marker/hatch/label treatment either way, since both route through this one component now.
 private struct MiniCard: View {
     let label: String
-    let pct: Int
+    let pct: Int?                  // nil = the window has reset and no new figure has arrived
     let resetsAt: Date?
     var expected: Double?          // nil disables the pace marker/label entirely
     var paceWindowDays: Double = 7 // for the tooltip's wording only
     @Environment(\.colorScheme) private var colorScheme
-    private var color: Color { hue(for: pct) }
+    private var color: Color { pct.map { hue(for: $0) } ?? Color.textMuted(colorScheme) }
 
     // ahead = amber, under = muted green (still burning, just slower than even), on-pace = plain
     // muted. Same semantics for Claude and Codex since there's only one paceLabel now.
     private var paceLabel: (text: String, color: Color)? {
-        guard let expected else { return nil }
+        guard let expected, let pct else { return nil }
         let diff = Double(pct) - expected
         if diff > 3 { return ("\(Int(diff.rounded()))% ahead of pace", .statusAmber) }
         if diff < -3 { return ("\(Int(abs(diff).rounded()))% under pace", Color.statusGreen.opacity(0.7)) }
@@ -317,18 +318,25 @@ private struct MiniCard: View {
                     .font(.system(size: 13))
                     .foregroundStyle(Color.textPrimary(colorScheme))
                 Spacer()
-                Text("\(pct)%")
+                Text(pct.map { "\($0)%" } ?? "—")
                     .font(.system(size: 13, weight: .semibold))
                     .monospacedDigit()
                     .foregroundStyle(color)
-                    .contentTransition(.numericText(value: Double(pct)))
+                    .contentTransition(.numericText(value: Double(pct ?? 0)))
                     .animation(.default, value: pct)
             }
-            BarView(pct: pct, color: color, height: 6, paceMarkerPct: expected)
+            BarView(pct: pct ?? 0, color: color, height: 6, paceMarkerPct: pct == nil ? nil : expected)
             // lineLimit 2 — verified real-data worst case ("resets Wed 23:59 · in 7d") overflows a
             // single line at this card's width by ~6pt but wraps cleanly into 2 with margin to
             // spare, so this fixes the actual truncation risk without needing minimumScaleFactor.
-            ResetLabel(date: resetsAt, size: 11, lineLimit: 2)
+            if pct == nil {
+                Text("reset, waiting for update")
+                    .font(.system(size: 11))
+                    .fixedSize(horizontal: false, vertical: true)
+                    .foregroundStyle(Color.textMuted(colorScheme))
+            } else {
+                ResetLabel(date: resetsAt, size: 11, lineLimit: 2)
+            }
             if let paceLabel {
                 HStack(spacing: 3) {
                     Text(paceLabel.text)
@@ -432,7 +440,10 @@ private struct TabPill: View {
 /// blank — known limitation), so UsageModel rasterizes this to an NSImage via ImageRenderer
 /// instead of instantiating it directly in the label; kept internal (not private) for that.
 struct MenuBarGaugeView: View {
-    let worst: Int
+    let worst: Int?               // nil = "—" (window reset, waiting for an update)
+    var onLight = false           // light menu bar: dark ink
+    var stale = false             // old data: dimmed
+    private var ink: Color { onLight ? .black : .white }
 
     /// Render canvas — mirrors the ImageRenderer output size in UsageModel.updateGaugeImage() so
     /// the two stay in lockstep. 16pt is the tallest height macOS reliably renders unclipped in
@@ -442,7 +453,10 @@ struct MenuBarGaugeView: View {
     // never reaches the frame edge — that's what the menu bar was clipping top/bottom.
     private static let ringPadding: CGFloat = canvasSize * 0.14
 
-    private var displayText: String { worst >= 100 ? "99+" : "\(worst)" }
+    private var displayText: String {
+        guard let worst else { return "—" }
+        return worst >= 100 ? "99+" : "\(worst)"
+    }
 
     // Per-digit-count ink-centroid correction, measured with the `--gauge-measure` pixel-centroid
     // harness (main.swift) against the ACTUAL production raster (ImageRenderer scale=4, same as
@@ -451,6 +465,7 @@ struct MenuBarGaugeView: View {
     // canvas. The snap lands differently per digit count, so 1-digit/2-digit/"99+" each need their
     // own x and y.
     private var digitOffset: (x: CGFloat, y: CGFloat) {
+        if worst == nil { return (0, 0) }
         switch displayText.count {
         case 1: return (0.137, 0.383)
         case 2: return (-0.103, 0.385)
@@ -460,10 +475,10 @@ struct MenuBarGaugeView: View {
 
     var body: some View {
         ZStack {
-            Circle().stroke(Color.white.opacity(0.25), lineWidth: 2)
+            Circle().stroke(ink.opacity(0.25), lineWidth: 2)
             Circle()
-                .trim(from: 0, to: CGFloat(min(max(worst, 0), 100)) / 100)
-                .stroke(hue(for: worst), style: StrokeStyle(lineWidth: 2, lineCap: .round))
+                .trim(from: 0, to: CGFloat(min(max(worst ?? 0, 0), 100)) / 100)
+                .stroke(hue(for: worst ?? 0), style: StrokeStyle(lineWidth: 2, lineCap: .round))
                 .rotationEffect(.degrees(-90))
             // Scaled down from the old 7/8pt to match the smaller (72%) ring so digits still clear
             // the stroke; "99+" shrinks further to keep clearing at 3 chars.
@@ -471,9 +486,10 @@ struct MenuBarGaugeView: View {
                 .font(.system(size: displayText.count > 2 ? 4.5 : 5.5, weight: .bold))
                 .monospacedDigit()
                 .multilineTextAlignment(.center)
-                .foregroundStyle(Color.white)
+                .foregroundStyle(ink)
                 .offset(x: digitOffset.x, y: digitOffset.y)
         }
+        .opacity(stale ? 0.4 : 1)
         .padding(Self.ringPadding)
         .frame(width: Self.canvasSize, height: Self.canvasSize)
     }
@@ -482,17 +498,17 @@ struct MenuBarGaugeView: View {
 /// Hero-column ring: 64pt, 7pt stroke, hue-colored fill arc, centered % numeral. Fill sweeps in
 /// with the same spring as the bars.
 private struct HeroRingGauge: View {
-    let pct: Int
+    let pct: Int? // nil = no data: empty ring and "—"
     var pacePct: Double? = nil // 0-100, nil = no pace marker (unknown window length)
     @Environment(\.colorScheme) private var colorScheme
     @State private var animatedPct: Int = 0
-    private var color: Color { hue(for: pct) }
+    private var color: Color { pct.map { hue(for: $0) } ?? Color.textMuted(colorScheme) }
 
     // "%" reads as a superscripted unit — smaller, baseline-raised — while the numeral keeps the
     // full serif size. Composed via Text string interpolation (the `+` concatenation operator is
     // deprecated as of macOS 26).
     private var numeral: Text {
-        Text("\(pct)").font(.system(size: 23, weight: .semibold, design: .serif))
+        Text("\(pct ?? 0)").font(.system(size: 23, weight: .semibold, design: .serif))
     }
     private var percentSign: Text {
         Text("%")
@@ -514,7 +530,7 @@ private struct HeroRingGauge: View {
             Circle().stroke(Color.hairline(colorScheme), lineWidth: 7)
             // Dashed pace arc — only when under pace; static (final pct, not animatedPct), same
             // as BarView's pace hatch/tick (see comment at line ~259).
-            if let pacePct, pacePct > Double(pct) + 1 {
+            if let pacePct, let pct, pacePct > Double(pct) + 1 {
                 Circle()
                     .trim(from: CGFloat(pct) / 100, to: CGFloat(min(pacePct, 100)) / 100)
                     .stroke(paceArcColor, style: StrokeStyle(lineWidth: 5, dash: [1.2, 1.8]))
@@ -533,11 +549,11 @@ private struct HeroRingGauge: View {
                     .offset(y: -32)
                     .rotationEffect(.degrees(pacePct / 100 * 360))
             }
-            Text("\(numeral)\(percentSign)")
+            (pct == nil ? Text("—").font(.system(size: 23, weight: .semibold, design: .serif)) : Text("\(numeral)\(percentSign)"))
                 .lineLimit(1)
                 .minimumScaleFactor(0.6)
                 .foregroundStyle(color)
-                .contentTransition(.numericText(value: Double(pct)))
+                .contentTransition(.numericText(value: Double(pct ?? 0)))
                 .animation(.default, value: pct)
         }
     }
@@ -552,10 +568,10 @@ private struct HeroRingGauge: View {
         }
         .frame(width: 64, height: 64)
         .onAppear {
-            withAnimation(fillSpring) { animatedPct = pct }
+            withAnimation(fillSpring) { animatedPct = pct ?? 0 }
         }
         .onChange(of: pct) { _, newValue in
-            withAnimation(fillSpring) { animatedPct = newValue }
+            withAnimation(fillSpring) { animatedPct = newValue ?? 0 }
         }
     }
 }
@@ -600,17 +616,30 @@ private func rangeLabel(_ range: InsightsRange, firstDay: String?) -> String {
     }
 }
 
-/// "Claude $X · Codex $Y", only when both tools have logs.
+/// "Claude $X · Codex $Y", only when both tools have logs. In the All range, when their logs start
+/// on different days, one line each with its own start date.
+func breakdownText(_ summary: CostSummary, range: InsightsRange) -> String? {
+    guard let claude = summary.claude, let codex = summary.codex else { return nil }
+    let parts = ["Claude \(dollars(claude))", "Codex \(dollars(codex))"]
+    if range == .all, let a = summary.claudeFirstDay, let b = summary.codexFirstDay, a != b {
+        return "\(parts[0]) \(rangeLabel(.all, firstDay: a))\n\(parts[1]) \(rangeLabel(.all, firstDay: b))"
+    }
+    return parts.joined(separator: " · ")
+}
+
 private struct CostBreakdown: View {
     let summary: CostSummary
+    let range: InsightsRange
     @Environment(\.colorScheme) private var colorScheme
 
     var body: some View {
-        if let claude = summary.claude, let codex = summary.codex {
-            Text("Claude \(dollars(claude)) · Codex \(dollars(codex))")
+        if let text = breakdownText(summary, range: range) {
+            Text(text)
                 .font(.system(size: 11))
                 .monospacedDigit()
-                .lineLimit(1)
+                .lineLimit(2)
+                .minimumScaleFactor(0.8)
+                .fixedSize(horizontal: false, vertical: true)
                 .foregroundStyle(Color.textMuted(colorScheme))
         }
     }
@@ -674,7 +703,7 @@ private struct InsightsView: View {
             Text(dollars(summary.total))
                 .font(.system(size: 24, weight: .semibold, design: .serif))
                 .foregroundStyle(Color.textPrimary(colorScheme))
-            CostBreakdown(summary: summary)
+            CostBreakdown(summary: summary, range: range)
         }
     }
 
@@ -796,7 +825,6 @@ private struct InsightsView: View {
     }
 
     private func codexByModel(_ models: [CodexCostScanner.ModelTokens]) -> some View {
-        let maxTokens = max(models.map(\.tokens).max() ?? 0, 1)
         return VStack(alignment: .leading, spacing: 8) {
             Text("Codex · by model")
                 .font(.system(size: 12))
@@ -808,8 +836,8 @@ private struct InsightsView: View {
                             .font(.system(size: 12))
                             .foregroundStyle(Color.textPrimary(colorScheme))
                             .frame(width: 90, alignment: .leading)
-                        BarView(pct: Int((Double(m.tokens) / Double(maxTokens) * 100).rounded()), color: .statusGreen, height: 6)
-                        Text(m.usd == 0 && m.unpriced > 0 ? tokenLabel(m.tokens) : dollars(m.usd))
+                        BarView(pct: Int((m.barFraction(in: models) * 100).rounded()), color: .statusGreen, height: 6)
+                        Text(m.showsTokens ? tokenLabel(m.tokens) : dollars(m.usd))
                             .font(.system(size: 12))
                             .monospacedDigit()
                             .foregroundStyle(Color.textPrimary(colorScheme))
@@ -839,14 +867,6 @@ struct PopoverContentView: View {
     // Independent of InsightsView's own range picker — hero just reads the already-cached
     // per-range aggregate for its headline $ figure.
     @State private var heroRange: InsightsRange = .all
-
-    private var sessionWindow: UsageWindow? {
-        model.windows.first { $0.id == "session" || $0.id == "five_hour" }
-    }
-
-    private var closestLimitWindow: UsageWindow? {
-        model.windows.max { $0.utilization < $1.utilization }
-    }
 
     private var remainingWindows: [UsageWindow] {
         model.windows
@@ -940,7 +960,7 @@ struct PopoverContentView: View {
                 .foregroundStyle(Color.textMuted(colorScheme))
             costDisplay
             if let summary = heroSummary {
-                CostBreakdown(summary: summary)
+                CostBreakdown(summary: summary, range: heroRange)
                 if !summary.unpriced.isEmpty {
                     Text("+ \(tokenLabel(summary.unpriced.values.reduce(0, +))) tokens on models without a known price")
                         .font(.system(size: 10))
@@ -1006,84 +1026,90 @@ struct PopoverContentView: View {
         }
     }
 
-    // Current session, falling back to the worst window if the session window is momentarily absent.
-    private var heroRingWindow: UsageWindow? { sessionWindow ?? closestLimitWindow }
-
     private var heroRight: some View {
-        VStack(alignment: .leading, spacing: 6) {
-            Text("Session")
+        // Session window, else the most-used one under its own name.
+        let w = model.headlineWindow
+        let isSession = w?.isSession ?? true
+        let pct = LimitsDisplay.pct(w, now: model.now)
+        return VStack(alignment: .leading, spacing: 6) {
+            Text(isSession ? "Session" : w?.label ?? "")
                 .font(.system(size: 12))
-                .lineLimit(1)
+                .lineLimit(2)
+                .fixedSize(horizontal: false, vertical: true)
                 .foregroundStyle(Color.textMuted(colorScheme))
-            if let w = heroRingWindow {
-                let pct = Int(w.utilization.rounded())
-                HeroRingGauge(pct: pct, pacePct: sessionWindow != nil ? expectedPct(resetsAt: w.resetsAt, windowDays: 5.0 / 24.0) : nil)
-                // "NN% left" merged into the reset line; ETA line below — relocated here from the
-                // now-removed full-width session row (redundant with this ring). Verified real
+            HeroRingGauge(pct: pct, pacePct: isSession && pct != nil ? expectedPct(resetsAt: w?.resetsAt, windowDays: 5.0 / 24.0) : nil)
+            if let w {
+                // "NN% left" merged into the reset line; pace note below. Verified real
                 // word-wrap: worst case "100% left · resets 23:59 · in 23h 59m" needs exactly 2
                 // lines at this column's width, both under it with margin.
-                Text(sessionResetLine(pct: pct, resetsAt: w.resetsAt))
+                Text(pct.map { sessionResetLine(pct: $0, resetsAt: w.resetsAt) } ?? "reset, waiting for update")
                     .font(.system(size: 11))
                     .monospacedDigit()
                     .lineLimit(2)
+                    .fixedSize(horizontal: false, vertical: true)
                     .foregroundStyle(Color.textMuted(colorScheme))
-                if sessionWindow != nil {
-                    if let eta = model.sessionETA, shouldShowETA(eta, resetsAt: w.resetsAt) {
-                        // Short form ("caps ~HH:mm") — "at this pace," doesn't fit the 120pt column
-                        // and truncated with an ellipsis; the ⓘ-adjacent pace context is obvious
-                        // without it. Verified: all HH:mm boundary values render at the same 67pt
-                        // (monospaced digits), comfortably under the column.
-                        HStack(spacing: 3) {
-                            Text("caps ~\(hhmmFormatter.string(from: eta))")
-                                .font(.system(size: 11))
-                                .monospacedDigit()
-                                .lineLimit(1)
-                                .foregroundStyle(Color.textMuted(colorScheme))
-                            Image(systemName: "info.circle")
-                                .font(.system(size: 10))
-                                .foregroundStyle(Color.textMuted(colorScheme))
-                                .help(etaTooltip)
-                        }
-                    } else {
-                        // Projection lands after reset (or slope too flat to project at all) —
-                        // positive state instead of nothing.
-                        HStack(spacing: 3) {
-                            Image(systemName: "checkmark")
-                                .font(.system(size: 10))
-                            Text("well within pace")
-                                .font(.system(size: 11))
-                                .lineLimit(1)
-                            Image(systemName: "info.circle")
-                                .font(.system(size: 10))
-                                .foregroundStyle(Color.textMuted(colorScheme))
-                                .help(paceOkTooltip)
-                        }
-                        .foregroundStyle(Color.statusGreen.opacity(0.7))
-                    }
+                if let pct {
+                    paceView(LimitsDisplay.paceNote(pct: pct, resetsAt: w.resetsAt,
+                                                    samples: isSession ? model.samples : [], now: model.now))
                 }
-            } else {
-                HeroRingGauge(pct: 0).opacity(0.3)
             }
         }
         // Fixed width, no layoutPriority — this is what was starving heroLeft.
         .frame(width: 120, alignment: .leading)
     }
 
+    @ViewBuilder
+    private func paceView(_ note: PaceNote) -> some View {
+        switch note {
+        case .limitReached:
+            Text("limit reached")
+                .font(.system(size: 11))
+                .foregroundStyle(Color.statusRed)
+        case .caps(let eta):
+            // Short form ("caps ~HH:mm") — "at this pace," doesn't fit the 120pt column
+            // and truncated with an ellipsis; the ⓘ-adjacent pace context is obvious
+            // without it. Verified: all HH:mm boundary values render at the same 67pt
+            // (monospaced digits), comfortably under the column.
+            HStack(spacing: 3) {
+                Text("caps ~\(hhmmFormatter.string(from: eta))")
+                    .font(.system(size: 11))
+                    .monospacedDigit()
+                    .lineLimit(1)
+                    .foregroundStyle(Color.textMuted(colorScheme))
+                Image(systemName: "info.circle")
+                    .font(.system(size: 10))
+                    .foregroundStyle(Color.textMuted(colorScheme))
+                    .help(etaTooltip)
+            }
+        case .withinPace:
+            HStack(spacing: 3) {
+                Image(systemName: "checkmark")
+                    .font(.system(size: 10))
+                Text("well within pace")
+                    .font(.system(size: 11))
+                    .lineLimit(1)
+                Image(systemName: "info.circle")
+                    .font(.system(size: 10))
+                    .foregroundStyle(Color.textMuted(colorScheme))
+                    .help(paceOkTooltip)
+            }
+            .foregroundStyle(Color.statusGreen.opacity(0.7))
+        case .none:
+            EmptyView()
+        }
+    }
+
     // MARK: Claude section
 
-    // Status reads purely off recency of the last SUCCESS, not the latest attempt's outcome —
-    // a failed poll 3 minutes after a good one should still read calm, not flip to a warning.
+    private var isQuietError: Bool {
+        LimitsDisplay.isQuietLoginError(noLogin: model.errorIsNoLogin, cost: model.costSummary(.all),
+                                        hasCodexLimits: !model.codexWindows.isEmpty)
+    }
+
     private var claudeStatus: (text: String, color: Color) {
-        if model.hasNeverSucceeded {
-            return ("stale", .statusAmber)
-        }
-        if model.isRecentlySucceeded {
-            return ("live", .statusGreen)
-        }
-        if !model.isStale, let last = model.lastFetchDate {
-            return ("retrying (as of \(hhmmFormatter.string(from: last)))", .statusAmber)
-        }
-        return ("stale", .statusAmber)
+        let text = LimitsDisplay.status(lastSuccess: model.lastFetchDate, failed: model.errorMessage != nil, now: model.now)
+        if text == "live" { return (text, .statusGreen) }
+        return (text, isQuietError ? Color.textMuted(colorScheme) : .statusAmber)
     }
 
     @ViewBuilder
@@ -1097,25 +1123,23 @@ struct PopoverContentView: View {
                 isFetching: model.isFetching,
                 onRefresh: { Task { await model.manualRefresh() } }
             )
-            // Only the never-succeeded-this-run case shows the full error text; any later
-            // failure keeps showing the last-good windows/mini-cards retained on the model.
-            if model.hasNeverSucceeded, let error = model.errorMessage {
+            // After a later failure the last-good mini-cards stay, under the error.
+            if let error = model.errorMessage {
                 Text(error)
-                    .font(.system(size: 12))
-                    .foregroundStyle(Color.statusAmber)
-            } else {
-                // No more full-width session row here — redundant with the hero ring; its two
-                // info lines relocated into heroRight, sparkline into its own strip under hero.
-                if !remainingWindows.isEmpty {
-                    LazyVGrid(columns: [GridItem(.flexible(), spacing: 10), GridItem(.flexible())], spacing: 10) {
-                        ForEach(remainingWindows) { w in
-                            MiniCard(
-                                label: shortWindowName(w),
-                                pct: Int(w.utilization.rounded()),
-                                resetsAt: w.resetsAt,
-                                expected: w.label.hasPrefix("Weekly") ? expectedPct(resetsAt: w.resetsAt) : nil
-                            )
-                        }
+                    .font(.system(size: isQuietError ? 11 : 12))
+                    .fixedSize(horizontal: false, vertical: true)
+                    .foregroundStyle(isQuietError ? Color.textMuted(colorScheme) : .statusAmber)
+            }
+            // No more full-width session row here — redundant with the hero ring.
+            if !remainingWindows.isEmpty {
+                LazyVGrid(columns: [GridItem(.flexible(), spacing: 10), GridItem(.flexible())], spacing: 10) {
+                    ForEach(remainingWindows) { w in
+                        MiniCard(
+                            label: shortWindowName(w),
+                            pct: LimitsDisplay.pct(w, now: model.now),
+                            resetsAt: w.resetsAt,
+                            expected: w.label.hasPrefix("Weekly") ? expectedPct(resetsAt: w.resetsAt) : nil
+                        )
                     }
                 }
             }
@@ -1154,7 +1178,7 @@ struct PopoverContentView: View {
                 if model.codexWindows.count == 1, let w = model.codexWindows.first {
                     MiniCard(
                         label: w.label.lowercased(),
-                        pct: Int(w.usedPercent.rounded()),
+                        pct: codexPct(w),
                         resetsAt: w.resetsAt,
                         expected: codexExpectedPct(for: w),
                         paceWindowDays: w.label == "Session (5h)" ? 5.0 / 24.0 : 7
@@ -1166,7 +1190,7 @@ struct PopoverContentView: View {
                             // just a different period. Unknown window lengths get no pace marker.
                             MiniCard(
                                 label: w.label.lowercased(),
-                                pct: Int(w.usedPercent.rounded()),
+                                pct: codexPct(w),
                                 resetsAt: w.resetsAt,
                                 expected: codexExpectedPct(for: w),
                                 paceWindowDays: w.label == "Session (5h)" ? 5.0 / 24.0 : 7
@@ -1176,6 +1200,10 @@ struct PopoverContentView: View {
                 }
             }
         }
+    }
+
+    private func codexPct(_ w: CodexWindow) -> Int? {
+        w.isExpired(model.now) ? nil : Int(w.usedPercent.rounded())
     }
 
     private func codexExpectedPct(for w: CodexWindow) -> Double? {
@@ -1248,6 +1276,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     private var hostingView: NSHostingView<PopoverContentView>!
     private var outsideClickMonitor: Any?
     private var keyMonitor: Any?
+    private var appearanceObservation: NSKeyValueObservation?
 
     func applicationDidFinishLaunching(_ notification: Notification) {
         statusItem = NSStatusBar.system.statusItem(withLength: NSStatusItem.squareLength)
@@ -1255,6 +1284,12 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         statusItem.button?.target = self
         updateStatusButton()
         observeGaugeChanges()
+        // The menu bar's light/dark follows the wallpaper, so ask the button, not the system setting.
+        appearanceObservation = statusItem.button?.observe(\.effectiveAppearance, options: [.initial]) { [weak self] button, _ in
+            Task { @MainActor in
+                self?.model.menuBarIsDark = button.effectiveAppearance.bestMatch(from: [.aqua, .darkAqua]) == .darkAqua
+            }
+        }
 
         panel = makePanel()
 

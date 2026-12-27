@@ -56,6 +56,75 @@ if CommandLine.arguments.contains("--selftest") {
     check("state selection picks 'well within pace' when slope is too flat to project (no eta)", shouldShowETA(nil, resetsAt: laterReset) == false)
 
 
+    // What the screens show when data is missing, old or expired.
+    func window(_ id: String, _ pct: Double, _ resetIn: TimeInterval?, label: String? = nil) -> UsageWindow {
+        UsageWindow(id: id, label: label ?? id, utilization: pct, resetsAt: resetIn.map { now.addingTimeInterval($0) })
+    }
+    check("no windows: no headline and no percentage",
+          LimitsDisplay.headline([], now: now) == nil && LimitsDisplay.pct(nil, now: now) == nil)
+    check("never fetched reads 'not connected'", LimitsDisplay.status(lastSuccess: nil, failed: true, now: now) == "not connected")
+    let weeklyOnly = [window("weekly_all", 40, 86400), window("weekly_scoped:X", 70, 86400, label: "Weekly · X")]
+    check("no 5h window: most-used window, under its own label", LimitsDisplay.headline(weeklyOnly, now: now)?.label == "Weekly · X")
+    check("session window wins over a more used weekly one",
+          LimitsDisplay.headline(weeklyOnly + [window("session", 5, 3600)], now: now)?.id == "session")
+    check("expired weekly window is not the headline while another is running",
+          LimitsDisplay.headline([window("weekly_all", 90, -60), window("weekly_scoped:X", 10, 86400)], now: now)?.utilization == 10)
+    check("window past its reset shows no percentage",
+          LimitsDisplay.pct(window("session", 83, -1), now: now) == nil && LimitsDisplay.pct(window("session", 83, 60), now: now) == 83)
+
+    func samples(_ pcts: [(minsAgo: Double, pct: Double)]) -> [UsageSample] {
+        pcts.map { UsageSample(ts: now.addingTimeInterval(-$0.minsAgo * 60), sessionPct: $0.pct, weeklyPct: 0) }
+    }
+    func pace(_ pct: Int, _ resetIn: TimeInterval?, _ s: [UsageSample]) -> PaceNote {
+        LimitsDisplay.paceNote(pct: pct, resetsAt: resetIn.map { now.addingTimeInterval($0) }, samples: s, now: now)
+    }
+    let level = samples([(20, 10), (10, 10), (0, 10)])
+    check("pace: 100% is 'limit reached', even with no reset time or samples", pace(100, nil, []) == .limitReached)
+    check("pace: under 3 samples says nothing", pace(10, 3600, Array(level.prefix(2))) == .none)
+    check("pace: no reset time says nothing", pace(10, nil, level) == .none)
+    check("pace: flat slope over 3 samples is within pace", pace(10, 3600, level) == .withinPace)
+    check("pace: cap after the reset is within pace", pace(20, 600, samples([(20, 10), (10, 15), (0, 20)])) == .withinPace)
+    check("pace: cap before the reset shows the time",
+          { if case .caps = pace(60, 4 * 3600, samples([(20, 20), (10, 40), (0, 60)])) { return true }; return false }())
+    // Reset in 4h55m: this window began 5 minutes ago, so only one sample belongs to it.
+    check("pace: samples from before the last reset are ignored",
+          pace(2, 5 * 3600 - 300, samples([(30, 80), (20, 90), (10, 95), (0, 2)])) == .none)
+
+    let hourAgo = now.addingTimeInterval(-3600)
+    check("gauge dims only after 15 minutes without a success",
+          !LimitsDisplay.isGaugeStale(lastSuccess: now.addingTimeInterval(-14 * 60), now: now)
+          && LimitsDisplay.isGaugeStale(lastSuccess: now.addingTimeInterval(-16 * 60), now: now))
+    check("a failure after a success reads 'as of', not 'live'",
+          LimitsDisplay.status(lastSuccess: now, failed: true, now: now).hasPrefix("as of ")
+          && LimitsDisplay.status(lastSuccess: hourAgo, failed: false, now: now).hasPrefix("as of ")
+          && LimitsDisplay.status(lastSuccess: now, failed: false, now: now) == "live")
+    func snap(_ windows: [UsageWindow], asOf: Date?) -> [String: Any] {
+        let data = SnapshotStore.payload(claudePlan: nil, codexPlan: nil, claudeWindows: windows,
+                                         codexWindows: [CodexWindow(id: "Weekly", label: "Weekly", usedPercent: 50, resetsAt: now.addingTimeInterval(-60))],
+                                         costTodayClaude: 1, costTodayCodex: nil, limitsAsOf: asOf, samples: [], now: now)!
+        return try! JSONSerialization.jsonObject(with: data) as! [String: Any]
+    }
+    let snapIso = ISO8601DateFormatter()
+    let old1 = snap([window("session", 83, -60), window("weekly_all", 20, 86400)], asOf: hourAgo)
+    check("snapshot is stamped with the last success, not now", old1["generatedAt"] as? String == snapIso.string(from: hourAgo))
+    check("snapshot leaves out windows past their reset",
+          (old1["claude"] as? [[String: Any]])?.map { $0["id"] as? String } == ["weekly_all"] && (old1["codex"] as? [Any])?.isEmpty == true)
+    check("snapshot with no successful fetch is never fresh", snap([], asOf: nil)["generatedAt"] as? String == "1970-01-01T00:00:00Z")
+
+    func costs(_ claude: Double?, _ codex: Double?, _ a: String?, _ b: String?) -> CostSummary {
+        CostSummary(claude: claude, codex: codex, unpriced: [:], firstDay: [a, b].compactMap { $0 }.min(), claudeFirstDay: a, codexFirstDay: b)
+    }
+    let apart = breakdownText(costs(1, 2, "2026-11-27", "2026-08-03"), range: .all) ?? ""
+    check("different start dates: each tool shows its own", apart.split(separator: "\n").count == 2
+          && apart.contains("27") && apart.contains("Nov") && apart.contains("Aug"))
+    check("same start date, or a 30D range: one line",
+          breakdownText(costs(1, 2, "2026-08-03", "2026-08-03"), range: .all) == "Claude $1 · Codex $2"
+          && breakdownText(costs(1, 2, "2026-11-27", "2026-08-03"), range: .last30) == "Claude $1 · Codex $2")
+    check("missing login is quiet only for a Codex-only user",
+          LimitsDisplay.isQuietLoginError(noLogin: true, cost: costs(nil, 2, nil, nil), hasCodexLimits: false)
+          && !LimitsDisplay.isQuietLoginError(noLogin: true, cost: costs(1, 2, nil, nil), hasCodexLimits: true)
+          && !LimitsDisplay.isQuietLoginError(noLogin: true, cost: costs(nil, nil, nil, nil), hasCodexLimits: false))
+
     // Cost accuracy — fixtures in a temp folder only, never real logs.
     let tmp = FileManager.default.temporaryDirectory.appendingPathComponent("tokenburn-selftest-\(UUID().uuidString)")
     func close(_ a: Double?, _ b: Double) -> Bool { a.map { abs($0 - b) < 1e-9 } ?? false }
@@ -184,6 +253,18 @@ if CommandLine.arguments.contains("--selftest") {
         check("Codex \(range.label) total matches its rows",
               close(i?.rangeTotalUSD, expected) && close(i?.byModel.reduce(0) { $0 + $1.usd }, expected))
     }
+
+    let long = codex("long", ["a.jsonl": context("gpt-5.5") + (0..<100).reduce(Data()) { $0 + event(1000, 0, 0, total: $1, daysAgo: $1) }
+                               + context("gpt-mystery") + event(9_000_000, 0, 0, total: 1000)])
+    let longAll = CodexCostScanner.insights(range: .all, cacheURL: long.cache)!
+    check("100 days of Codex chart by week, keeping every token",
+          longAll.dailyLast30.count <= 16 && longAll.dailyLast30.reduce(0) { $0 + $1.tokens } == 9_100_000)
+    check("unpriced model sorts last and its bar follows tokens",
+          longAll.byModel.map(\.model) == ["gpt-5.5", "gpt-mystery"]
+          && longAll.byModel.map { $0.barFraction(in: longAll.byModel) } == [1, 1])
+    typealias MT = CodexCostScanner.ModelTokens
+    let bars = [MT(model: "a", tokens: 10, usd: 8, unpriced: 0), MT(model: "b", tokens: 1000, usd: 2, unpriced: 0)]
+    check("bar length follows dollars, not tokens", bars.map { $0.barFraction(in: bars) } == [1, 0.25])
 
     try? FileManager.default.removeItem(at: tmp)
     exit(failures == 0 ? 0 : 1)
