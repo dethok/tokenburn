@@ -83,7 +83,7 @@ enum UsageFetcher {
     }
 
     private static func tokenFromFile() -> (token: String, plan: String?)? {
-        let path = FileManager.default.homeDirectoryForCurrentUser.appendingPathComponent(".claude/.credentials.json")
+        let path = AppPaths.claudeHome.appendingPathComponent(".credentials.json")
         guard let data = try? Data(contentsOf: path) else { return nil }
         return tokenFromCreds(data)
     }
@@ -197,12 +197,7 @@ enum UsageFetcher {
 // MARK: - Event log (evidence trail, no tokens/response bodies — one line per fetch attempt)
 
 enum EventLog {
-    private static let url: URL = {
-        let base = FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask)[0]
-            .appendingPathComponent("ClaudeUsage", isDirectory: true)
-        try? FileManager.default.createDirectory(at: base, withIntermediateDirectories: true)
-        return base.appendingPathComponent("app.log")
-    }()
+    private static let url = AppPaths.support.appendingPathComponent("app.log")
     private static let iso = ISO8601DateFormatter()
 
     /// "ISO8601 | claude|codex | ok N windows" or "... | err <short reason>". `detail` never
@@ -238,12 +233,7 @@ struct UsageSample: Codable {
 }
 
 enum SampleStore {
-    private static let url: URL = {
-        let base = FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask)[0]
-            .appendingPathComponent("ClaudeUsage", isDirectory: true)
-        try? FileManager.default.createDirectory(at: base, withIntermediateDirectories: true)
-        return base.appendingPathComponent("samples.json")
-    }()
+    private static let url = AppPaths.support.appendingPathComponent("samples.json")
     private static let cap = 500
 
     static func load() -> [UsageSample] {
@@ -291,6 +281,15 @@ enum SampleStore {
 
 // MARK: - Model
 
+struct CostSummary {
+    let claude: Double?              // nil = no logs for that tool
+    let codex: Double?
+    let unpriced: [String: Int64]    // model -> tokens with no known price
+    let firstDay: String?
+    var total: Double { (claude ?? 0) + (codex ?? 0) }
+    var hasData: Bool { claude != nil || codex != nil }
+}
+
 @MainActor
 @Observable
 final class UsageModel {
@@ -309,14 +308,11 @@ final class UsageModel {
     var codexPlanType: String?
     var codexSource: CodexUsage.Source?
 
-    var costUSD: Double?
     var isCostComputing = false
     var todayCostUSD: Double?      // always day-granular (from the 7d range) — the "All" range may bucket by week
-    var codexTodayCostUSD: Double? // set in refreshCost() — see the ponytail note there
+    var codexTodayCostUSD: Double?
 
-    // Lazily populated per InsightsRange (only .all is eager, on refreshCost) — each is a cheap
-    // in-memory re-aggregation of the already-scanned cache, but still off the main thread since
-    // the cache can hold tens of thousands of file entries.
+    // All three ranges are rebuilt after every scan, so whichever one is on screen stays current.
     var insightsByRange: [InsightsRange: CostScanner.Insights] = [:]
     var codexInsightsByRange: [InsightsRange: CodexCostScanner.Insights] = [:]
 
@@ -352,11 +348,11 @@ final class UsageModel {
         await refresh()
     }
 
-    /// 5-min timer trigger: skips if within the 429 backoff window (300s cadence already covers
-    /// the popover's 60s debounce).
+    /// 5-min timer trigger: the API fetch is skipped during a 429 backoff (300s cadence already
+    /// covers the popover's 60s debounce); the local cost scan always runs.
     private func refreshOnTimer() async {
-        guard !isInBackoff else { return }
-        await refresh()
+        if !isInBackoff { await refresh() }
+        await refreshCost()
     }
 
     private var isInBackoff: Bool {
@@ -365,20 +361,23 @@ final class UsageModel {
     }
 
     func refreshCost() async {
+        guard !isCostComputing else { return }
         isCostComputing = true
-        let result = await Task.detached(priority: .utility) { CostScanner.scan() }.value
-        costUSD = result.totalUSD
-        _ = await Task.detached(priority: .utility) { CodexCostScanner.scan() }.value
-        // The cache may have just changed — drop any range aggregations computed from the old one.
-        insightsByRange = [:]
-        codexInsightsByRange = [:]
-        await loadInsights(for: .all)
-        todayCostUSD = await Task.detached(priority: .utility) { CostScanner.insights(range: .last7)?.dailyLast30.last?.costUSD }.value
-        // ponytail: CodexCostScanner.Insights.dailyLast30 (DayTokens) carries token counts only —
-        // there is no per-day USD field anywhere in CodexCostScanner (only a range-aggregate
-        // rangeTotalUSD, which isn't "today"). Never invent a dollar figure, so this stays nil
-        // until the scanner grows real per-day USD tracking.
-        codexTodayCostUSD = nil
+        let (claude, codex) = await Task.detached(priority: .utility) {
+            CostScanner.scan()
+            CodexCostScanner.scan()
+            var claude: [InsightsRange: CostScanner.Insights] = [:]
+            var codex: [InsightsRange: CodexCostScanner.Insights] = [:]
+            for range in InsightsRange.allCases {
+                claude[range] = CostScanner.insights(range: range)
+                codex[range] = CodexCostScanner.insights(range: range)
+            }
+            return (claude, codex)
+        }.value
+        insightsByRange = claude
+        codexInsightsByRange = codex
+        todayCostUSD = claude[.last7].flatMap { $0.hasData ? $0.dailyLast30.last?.costUSD : nil }
+        codexTodayCostUSD = codex[.last7].flatMap { $0.hasData ? $0.dailyLast30.last?.usd : nil }
         isCostComputing = false
         SnapshotStore.write(
             claudePlan: claudePlan,
@@ -390,15 +389,15 @@ final class UsageModel {
         )
     }
 
-    /// Loads (and caches) the Insights tab's data for one time-range pill. Cheap in-memory
-    /// re-aggregation of the already-scanned cache, but still dispatched off the main thread.
-    func loadInsights(for range: InsightsRange) async {
-        if insightsByRange[range] == nil {
-            insightsByRange[range] = await Task.detached(priority: .utility) { CostScanner.insights(range: range) }.value
-        }
-        if codexInsightsByRange[range] == nil {
-            codexInsightsByRange[range] = await Task.detached(priority: .utility) { CodexCostScanner.insights(range: range) }.value
-        }
+    /// The one source for the hero and the Insights headline. nil while the first scan runs.
+    func costSummary(_ range: InsightsRange) -> CostSummary? {
+        guard let claude = insightsByRange[range], let codex = codexInsightsByRange[range] else { return nil }
+        return CostSummary(
+            claude: claude.hasData ? claude.rangeTotal : nil,
+            codex: codex.hasData ? codex.rangeTotalUSD : nil,
+            unpriced: claude.unpriced.merging(codex.unpriced, uniquingKeysWith: +),
+            firstDay: [claude.firstDay, codex.firstDay].compactMap { $0 }.min()
+        )
     }
 
     var worstUtilization: Int? {

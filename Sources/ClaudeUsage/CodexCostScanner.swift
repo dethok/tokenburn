@@ -10,321 +10,218 @@ import Foundation
 //   e.g. 28711 + 36794 = 65505 = the next event's total).
 // - total_tokens = input_tokens + output_tokens; cached_input_tokens/reasoning_output_tokens are
 //   sub-components of input/output respectively, not additive on top.
+// - Some token_count events repeat the previous one (unchanged total_token_usage): skipped.
 // Never logs/prints raw content — only counts and USD totals.
 
 enum CodexCostScanner {
     struct Result {
         var totalTokens: Int64 = 0
         var totalUSD: Double = 0
-        var allPriced = true   // false if any encountered model lacks a verified price
         var fileCount: Int = 0
+        var unpriced: [String: Int64] = [:]   // model -> tokens with no known price
     }
 
-    /// input/cachedInput/output token counts — kept split (not just a total) so USD can be
-    /// computed correctly from the cache at any aggregation granularity without a reparse.
-    struct TokenBreakdown: Codable {
-        var input: Int64 = 0
-        var cachedInput: Int64 = 0
-        var output: Int64 = 0
-        var total: Int64 { input + output }
-        static func + (a: TokenBreakdown, b: TokenBreakdown) -> TokenBreakdown {
-            TokenBreakdown(input: a.input + b.input, cachedInput: a.cachedInput + b.cachedInput, output: a.output + b.output)
+    // Standard tier, USD per million tokens, from https://developers.openai.com/api/docs/pricing
+    // (checked 2026-12-27). `long`: above 272,000 input tokens (cached included) the whole request
+    // costs 2x input, 2x cached input and 1.5x output. `cached` nil: the page lists no discount.
+    // Only models the page lists — never guess.
+    private struct Price { let input: Double; let cached: Double?; let output: Double; let long: Bool }
+
+    private static let priceTable: [String: Price] = {
+        var t: [String: Price] = [:]
+        func add(_ model: String, _ input: Double, _ cached: Double?, _ output: Double, long: Bool = false) {
+            t[model] = Price(input: input, cached: cached, output: output, long: long)
         }
-    }
-
-    private struct Price { let inPerM: Double; let cachedPerM: Double; let outPerM: Double }
-
-    // Verified against https://developers.openai.com/api/docs/pricing (platform.openai.com/docs/pricing
-    // redirects there) on 2026-07-20. Only "gpt-5.5" exact-matched a row on the fetched page.
-    // gpt-5.5-codex / gpt-5.6 / gpt-5.6-codex — all present in the real logs — did NOT appear under
-    // those exact names (the page only lists gpt-5.6-sol/terra/luna variants and gpt-5.5-pro).
-    // Add them here once independently verified against a real price row; never guess.
-    private static let priceTable: [String: Price] = [
-        "gpt-5.5": Price(inPerM: 5.00, cachedPerM: 0.50, outPerM: 30.00),
-    ]
-
-    private static func costUSD(_ b: TokenBreakdown, model: String) -> Double? {
-        guard let p = priceTable[model] else { return nil }
-        let nonCachedInput = max(Double(b.input - b.cachedInput), 0)
-        return (nonCachedInput * p.inPerM + Double(b.cachedInput) * p.cachedPerM + Double(b.output) * p.outPerM) / 1_000_000
-    }
-
-    private static let isoWithFraction: ISO8601DateFormatter = {
-        let f = ISO8601DateFormatter()
-        f.formatOptions = [.withInternetDateTime, .withFractionalSeconds]
-        return f
+        for m in ["gpt-6.3-astra", "gpt-6.2-astra"] { add(m, 8, 0.40, 40, long: true) }
+        add("gpt-6-astra", 10, 1.00, 50, long: true)
+        for m in ["gpt-6.2-sol", "gpt-6.1-sol"] { add(m, 2, 0.10, 10, long: true) }
+        add("gpt-6-sol", 2, 0.20, 10, long: true)
+        add("gpt-6.1-terra", 1, 0.05, 5, long: true)
+        add("gpt-6-luna", 0.10, 0.01, 0.50, long: true)
+        add("gpt-5.6-sol", 5, 0.50, 30, long: true)
+        add("gpt-5.6-terra", 2, 0.20, 12, long: true)
+        add("gpt-5.6-luna", 0.20, 0.02, 1.20, long: true)
+        add("gpt-5.5", 5, 0.50, 30, long: true)
+        add("gpt-5.5-pro", 30, nil, 180, long: true)
+        add("gpt-5.4", 2.50, 0.25, 15, long: true)
+        add("gpt-5.4-pro", 30, nil, 180, long: true)
+        add("gpt-5.4-mini", 0.75, 0.075, 4.50)
+        add("gpt-5.4-nano", 0.20, 0.02, 1.25)
+        add("gpt-5.3-codex", 1.75, 0.175, 14)
+        add("gpt-5.2", 1.75, 0.175, 14)
+        add("gpt-5.2-pro", 21, nil, 168)
+        add("gpt-5.1", 1.25, 0.125, 10)
+        add("gpt-4.1", 2, 0.50, 8)
+        add("gpt-4.1-mini", 0.40, 0.10, 1.60)
+        add("gpt-4o", 2.50, 1.25, 10)
+        add("gpt-4o-mini", 0.15, 0.075, 0.60)
+        t["gpt-5.6"] = t["gpt-5.6-sol"]
+        return t
     }()
-    private static let iso = ISO8601DateFormatter()
-    private static func parseTimestamp(_ s: String) -> Date? {
-        isoWithFraction.date(from: s) ?? iso.date(from: s)
+
+    /// Price of ONE request (the long-context rule is per request). nil = no known price.
+    static func cost(input: Int64, cachedInput: Int64, output: Int64, model: String) -> Double? {
+        guard let p = priceTable[model] else { return nil }
+        let long = p.long && input > 272_000
+        let cached = min(cachedInput, input)
+        let inputUSD = Double(input - cached) * p.input + Double(cached) * (p.cached ?? p.input)
+        return (inputUSD * (long ? 2 : 1) + Double(output) * p.output * (long ? 1.5 : 1)) / 1_000_000
     }
 
-    private struct ParseResult {
+    private struct Bucket: Codable {
         var tokens: Int64 = 0
         var usd: Double = 0
-        var allPriced = true
-        var dayModels: [String: [String: TokenBreakdown]] = [:]   // day -> model -> token breakdown
+        var unpriced: Int64 = 0
     }
 
-    /// Walks one session file: tracks the current model via turn_context, sums token_count
-    /// events' last_token_usage (the per-turn delta), buckets by day AND model together.
+    /// Walks one session file: tracks the current model via turn_context, prices each token_count
+    /// event's last_token_usage (the per-turn delta), buckets by day AND model together.
     ///
-    /// Events before the first turn_context model marker are buffered, not bucketed immediately:
-    /// verified against real files that sessions never switch models mid-file (0/30 sampled, plus
-    /// 0/376 with >1 distinct model in a broader scan), so pre-marker events are backfilled to
-    /// this file's first-seen model once we know it. Only a file with NO marker anywhere becomes
-    /// "unattributed" (never a per-event "unknown" bucket).
-    private static func parseFile(_ url: URL) -> ParseResult {
-        guard let data = try? Data(contentsOf: url), let text = String(data: data, encoding: .utf8) else { return ParseResult() }
-        var result = ParseResult()
+    /// Events before the first turn_context model marker are buffered and backfilled to this
+    /// file's first-seen model (sessions don't switch models before it). A file with NO marker
+    /// anywhere is "unknown model" usage, which is unpriced.
+    private static func parseFile(_ url: URL) -> [String: [String: Bucket]] {
+        var dayModels: [String: [String: Bucket]] = [:]
         var currentModel: String?
         var firstSeenModel: String?
-        var pending: [(day: String, breakdown: TokenBreakdown, tokens: Int64)] = []
+        var previousTotal: NSDictionary?
+        var pending: [(day: String, input: Int64, cached: Int64, output: Int64)] = []
 
-        func bucket(day: String, breakdown: TokenBreakdown, tokens: Int64, model: String) {
-            result.tokens += tokens
-            if let usd = costUSD(breakdown, model: model) {
-                result.usd += usd
+        func bucket(_ e: (day: String, input: Int64, cached: Int64, output: Int64), model: String) {
+            var b = dayModels[e.day]?[model] ?? Bucket()
+            b.tokens += e.input + e.output
+            if let usd = cost(input: e.input, cachedInput: e.cached, output: e.output, model: model) {
+                b.usd += usd
             } else {
-                result.allPriced = false
+                b.unpriced += e.input + e.output
             }
-            let existing = result.dayModels[day]?[model] ?? TokenBreakdown()
-            result.dayModels[day, default: [:]][model] = existing + breakdown
+            dayModels[e.day, default: [:]][model] = b
         }
 
-        for line in text.split(separator: "\n", omittingEmptySubsequences: true) {
-            guard line.contains("turn_context") || line.contains("token_count") else { continue }
-            guard let lineData = line.data(using: .utf8),
-                  let obj = try? JSONSerialization.jsonObject(with: lineData) as? [String: Any],
-                  let payload = obj["payload"] as? [String: Any] else { continue }
-
+        LogReader.forEachLine(of: url, containing: ["turn_context", "token_count"]) { obj in
+            guard let payload = obj["payload"] as? [String: Any] else { return }
             if obj["type"] as? String == "turn_context" {
                 if let m = payload["model"] as? String {
                     currentModel = m
                     if firstSeenModel == nil { firstSeenModel = m }
                 }
-                continue
+                return
             }
             guard payload["type"] as? String == "token_count",
                   let info = payload["info"] as? [String: Any],
-                  let last = info["last_token_usage"] as? [String: Any],
-                  let totalTokens = (last["total_tokens"] as? NSNumber)?.int64Value else { continue }
-            guard let ts = obj["timestamp"] as? String, let date = parseTimestamp(ts) else { continue }
-
-            let breakdown = TokenBreakdown(
-                input: (last["input_tokens"] as? NSNumber)?.int64Value ?? 0,
-                cachedInput: (last["cached_input_tokens"] as? NSNumber)?.int64Value ?? 0,
-                output: (last["output_tokens"] as? NSNumber)?.int64Value ?? 0
-            )
-            let day = CostScanner.dayFormatter.string(from: date)
-
-            if let currentModel {
-                bucket(day: day, breakdown: breakdown, tokens: totalTokens, model: currentModel)
-            } else {
-                pending.append((day, breakdown, totalTokens))
+                  let last = info["last_token_usage"] as? [String: Any] else { return }
+            if let total = info["total_token_usage"] as? NSDictionary {
+                if total == previousTotal { return }
+                previousTotal = total
             }
+            func count(_ key: String) -> Int64 { (last[key] as? NSNumber)?.int64Value ?? 0 }
+            let event = (day: LogReader.day(of: obj["timestamp"]), input: count("input_tokens"),
+                         cached: count("cached_input_tokens"), output: count("output_tokens"))
+            // Post-compaction estimates carry only total_tokens — not billed usage.
+            guard event.input + event.output > 0 else { return }
+            if let currentModel { bucket(event, model: currentModel) } else { pending.append(event) }
         }
 
-        let backfillModel = firstSeenModel ?? "unattributed"
-        for item in pending {
-            bucket(day: item.day, breakdown: item.breakdown, tokens: item.tokens, model: backfillModel)
-        }
-        return result
+        for event in pending { bucket(event, model: firstSeenModel ?? "unknown model") }
+        return dayModels
     }
 
-    // MARK: - Cache (path -> size/mtime/tokens/usd/allPriced/dayModels)
+    // MARK: - Cache (relative path -> size/mtime/dayModels)
 
     private struct CacheEntry: Codable {
         let size: Int64
         let mtime: Double
-        let tokens: Int64
-        let usd: Double
-        let allPriced: Bool
-        let dayModels: [String: [String: TokenBreakdown]]
+        let dayModels: [String: [String: Bucket]]
     }
 
-    private static let cacheVersion = 2   // day->model->TokenBreakdown (same generation as CostScanner's v3 dayModels)
-    private struct CachePayload: Codable {
-        var version: Int
-        var files: [String: CacheEntry]
-    }
-
-    private static let cacheURL: URL = {
-        let base = FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask)[0]
-            .appendingPathComponent("ClaudeUsage", isDirectory: true)
-        try? FileManager.default.createDirectory(at: base, withIntermediateDirectories: true)
-        return base.appendingPathComponent("codex-cost-cache.json")
-    }()
-
-    private static func loadCache() -> [String: CacheEntry] {
-        guard let data = try? Data(contentsOf: cacheURL),
-              let payload = try? JSONDecoder().decode(CachePayload.self, from: data),
-              payload.version == cacheVersion else { return [:] }
-        return payload.files
-    }
-
-    private static func saveCache(_ cache: [String: CacheEntry]) {
-        guard let data = try? JSONEncoder().encode(CachePayload(version: cacheVersion, files: cache)) else { return }
-        try? data.write(to: cacheURL)
-    }
-
-    private static func sessionFiles() -> [URL] {
-        let root = FileManager.default.homeDirectoryForCurrentUser.appendingPathComponent(".codex/sessions")
-        guard let enumerator = FileManager.default.enumerator(
-            at: root,
-            includingPropertiesForKeys: [.fileSizeKey, .contentModificationDateKey],
-            options: [.skipsHiddenFiles]
-        ) else { return [] }
-        var files: [URL] = []
-        for case let url as URL in enumerator where url.pathExtension == "jsonl" {
-            files.append(url)
-        }
-        return files
-    }
+    // Bump on any change to CacheEntry's shape or to what's accumulated per file (including prices).
+    private static let cacheVersion = 3
+    static var defaultCacheURL: URL { AppPaths.support.appendingPathComponent("codex-cost-cache.json") }
 
     /// Incremental scan, same shape as CostScanner.scan(): unchanged files reuse cached counts.
-    static func scan(forceFull: Bool = false) -> Result {
-        let cache = loadCache()
+    @discardableResult
+    static func scan(forceFull: Bool = false, root: URL = AppPaths.codexLogs, cacheURL: URL = defaultCacheURL) -> Result {
+        let cache: [String: CacheEntry] = LogReader.loadCache(cacheURL, version: cacheVersion) ?? [:]
         var newCache: [String: CacheEntry] = [:]
         var result = Result()
-        let files = sessionFiles()
+        let files = LogReader.files(under: root)
         result.fileCount = files.count
 
-        for url in files {
-            let path = url.path
-            guard let attrs = try? url.resourceValues(forKeys: [.fileSizeKey, .contentModificationDateKey]),
-                  let size = attrs.fileSize, let mtime = attrs.contentModificationDate else { continue }
-            let mtimeStamp = mtime.timeIntervalSince1970
-
-            if !forceFull, let cached = cache[path], cached.size == Int64(size), cached.mtime == mtimeStamp {
-                result.totalTokens += cached.tokens
-                result.totalUSD += cached.usd
-                result.allPriced = result.allPriced && cached.allPriced
-                newCache[path] = cached
-                continue
+        for file in files {
+            let entry: CacheEntry
+            if !forceFull, let cached = cache[file.path], cached.size == file.size, cached.mtime == file.mtime {
+                entry = cached
+            } else {
+                entry = CacheEntry(size: file.size, mtime: file.mtime, dayModels: parseFile(file.url))
             }
-
-            let parsed = parseFile(url)
-            result.totalTokens += parsed.tokens
-            result.totalUSD += parsed.usd
-            result.allPriced = result.allPriced && parsed.allPriced
-            newCache[path] = CacheEntry(
-                size: Int64(size), mtime: mtimeStamp, tokens: parsed.tokens, usd: parsed.usd,
-                allPriced: parsed.allPriced, dayModels: parsed.dayModels
-            )
+            newCache[file.path] = entry
+            for (model, b) in entry.dayModels.values.flatMap({ $0 }) {
+                result.totalTokens += b.tokens
+                result.totalUSD += b.usd
+                if b.unpriced > 0 { result.unpriced[model, default: 0] += b.unpriced }
+            }
         }
 
-        saveCache(newCache)
+        LogReader.saveCache(newCache, to: cacheURL, version: cacheVersion)
         return result
     }
 
     // MARK: - Insights
 
-    struct DayTokens: Identifiable { var id: String { day }; let day: String; let tokens: Int64 }
-    struct ModelTokens: Identifiable { var id: String { model }; let model: String; let tokens: Int64; let usd: Double? }
+    struct DayTokens: Identifiable { var id: String { day }; let day: String; let tokens: Int64; let usd: Double }
+    struct ModelTokens: Identifiable { var id: String { model }; let model: String; let tokens: Int64; let usd: Double; let unpriced: Int64 }
 
     struct Insights {
         let dailyLast30: [DayTokens]
-        let byModel: [ModelTokens]
-        let total7dTokens: Int64
-        let total30dTokens: Int64
-        let totalAllTimeTokens: Int64
-        let rangeTotalTokens: Int64
+        let byModel: [ModelTokens]     // top 4 + "other"; usd sums to rangeTotalUSD
         let rangeTotalUSD: Double
-        let allPriced: Bool   // false -> UI shows tokens only, no $ anywhere for Codex
+        let unpriced: [String: Int64]  // model -> tokens with no price, in the range
+        let firstDay: String?
+        let hasData: Bool
     }
 
-    private static func lastNDayKeys(_ n: Int, today: Date, calendar: Calendar) -> [String] {
-        (0..<n).reversed().compactMap { offset in
-            calendar.date(byAdding: .day, value: -offset, to: today).map { CostScanner.dayFormatter.string(from: $0) }
+    /// nil until a scan has written the cache (first scan still running).
+    static func insights(range: InsightsRange = .all, cacheURL: URL = defaultCacheURL) -> Insights? {
+        guard let cache: [String: CacheEntry] = LogReader.loadCache(cacheURL, version: cacheVersion) else { return nil }
+
+        let scope = LogReader.scope(range)
+        var days: [String: Bucket] = [:]
+        var models: [String: Bucket] = [:]
+        func add(_ b: Bucket, to sum: inout Bucket) {
+            sum.tokens += b.tokens; sum.usd += b.usd; sum.unpriced += b.unpriced
         }
-    }
-
-    /// nil until the cache has at least one entry (first scan still running).
-    static func insights(range: InsightsRange = .all) -> Insights? {
-        let cache = loadCache()
-        guard !cache.isEmpty else { return nil }
-
-        var dayTotals: [String: Int64] = [:]
-        var allDayKeys = Set<String>()
-        var allPriced = true
         for entry in cache.values {
-            allPriced = allPriced && entry.allPriced
-            for (day, models) in entry.dayModels {
-                allDayKeys.insert(day)
-                dayTotals[day, default: 0] += models.values.reduce(0) { $0 + $1.total }
-            }
-        }
-        guard !allDayKeys.isEmpty else { return nil }
-
-        let calendar = Calendar.current
-        let today = Date()
-        let sortedDays = allDayKeys.sorted()
-
-        let scopeDayKeys: Set<String>
-        switch range {
-        case .last7: scopeDayKeys = Set(lastNDayKeys(7, today: today, calendar: calendar))
-        case .last30: scopeDayKeys = Set(lastNDayKeys(30, today: today, calendar: calendar))
-        case .all: scopeDayKeys = allDayKeys
-        }
-
-        var modelTotals: [String: TokenBreakdown] = [:]
-        var rangeTotalTokens: Int64 = 0
-        for entry in cache.values {
-            for (day, models) in entry.dayModels where scopeDayKeys.contains(day) {
-                for (model, breakdown) in models {
-                    modelTotals[model] = (modelTotals[model] ?? TokenBreakdown()) + breakdown
-                    rangeTotalTokens += breakdown.total
+            for (day, byModel) in entry.dayModels {
+                for (model, b) in byModel {
+                    if !day.isEmpty { add(b, to: &days[day, default: Bucket()]) }
+                    if scope?.contains(day) ?? true { add(b, to: &models[model, default: Bucket()]) }
                 }
             }
         }
 
-        let chartDays: [DayTokens]
+        let chartKeys: [String]
         switch range {
-        case .last7:
-            chartDays = lastNDayKeys(7, today: today, calendar: calendar).map { DayTokens(day: $0, tokens: dayTotals[$0] ?? 0) }
-        case .last30:
-            chartDays = lastNDayKeys(30, today: today, calendar: calendar).map { DayTokens(day: $0, tokens: dayTotals[$0] ?? 0) }
-        case .all:
-            chartDays = sortedDays.map { DayTokens(day: $0, tokens: dayTotals[$0] ?? 0) }
+        case .last7: chartKeys = LogReader.lastNDayKeys(7)
+        case .last30: chartKeys = LogReader.lastNDayKeys(30)
+        case .all: chartKeys = days.keys.sorted()
         }
 
-        let total7d = lastNDayKeys(7, today: today, calendar: calendar).reduce(Int64(0)) { $0 + (dayTotals[$1] ?? 0) }
-        let total30d = lastNDayKeys(30, today: today, calendar: calendar).reduce(Int64(0)) { $0 + (dayTotals[$1] ?? 0) }
-        let totalAllTime = dayTotals.values.reduce(0, +)
-
-        // "unattributed" (a whole file with no model marker at all) is real but rare — hide it
-        // once it's under 1% of the range's tokens so it doesn't clutter the top-4 model list.
-        let byModel = modelTotals
-            .filter { entry in
-                entry.key != "unattributed" || rangeTotalTokens == 0 || Double(entry.value.total) / Double(rangeTotalTokens) >= 0.01
-            }
-            .map { ModelTokens(model: $0.key, tokens: $0.value.total, usd: costUSD($0.value, model: $0.key)) }
-            .sorted { $0.tokens > $1.tokens }
-        let rangeTotalUSD = allPriced ? modelTotals.reduce(0.0) { $0 + (costUSD($1.value, model: $1.key) ?? 0) } : 0
+        let sorted = models.map { ModelTokens(model: $0.key, tokens: $0.value.tokens, usd: $0.value.usd, unpriced: $0.value.unpriced) }
+            .sorted { ($0.usd, $0.tokens) > ($1.usd, $1.tokens) }
+        var byModel = Array(sorted.prefix(4))
+        let rest = sorted.dropFirst(4)
+        if !rest.isEmpty {
+            byModel.append(ModelTokens(model: "other", tokens: rest.reduce(0) { $0 + $1.tokens },
+                                       usd: rest.reduce(0) { $0 + $1.usd }, unpriced: rest.reduce(0) { $0 + $1.unpriced }))
+        }
 
         return Insights(
-            dailyLast30: chartDays,
-            byModel: Array(byModel.prefix(4)),
-            total7dTokens: total7d,
-            total30dTokens: total30d,
-            totalAllTimeTokens: totalAllTime,
-            rangeTotalTokens: rangeTotalTokens,
-            rangeTotalUSD: rangeTotalUSD,
-            allPriced: allPriced
+            dailyLast30: chartKeys.map { DayTokens(day: $0, tokens: days[$0]?.tokens ?? 0, usd: days[$0]?.usd ?? 0) },
+            byModel: byModel,
+            rangeTotalUSD: models.values.reduce(0) { $0 + $1.usd },
+            unpriced: models.compactMapValues { $0.unpriced > 0 ? $0.unpriced : nil },
+            firstDay: days.keys.min(),
+            hasData: !days.isEmpty || !models.isEmpty
         )
-    }
-
-    /// Sum of whatever's already cached, no rescan — used by --print-cost.
-    static func cachedTotals() -> (tokens: Int64, usd: Double, allPriced: Bool)? {
-        let cache = loadCache()
-        guard !cache.isEmpty else { return nil }
-        var tokens: Int64 = 0, usd = 0.0, allPriced = true
-        for entry in cache.values {
-            tokens += entry.tokens
-            usd += entry.usd
-            allPriced = allPriced && entry.allPriced
-        }
-        return (tokens, usd, allPriced)
     }
 }

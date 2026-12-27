@@ -580,27 +580,53 @@ private struct RangePill: View {
     }
 }
 
-/// Local-only spend breakdown — Claude from CostScanner's cache, Codex (tokens; $ only once every
-/// model in the logs is verified-priced) from CodexCostScanner's. The 7D/30D/All pills scope the
-/// chart, headline total, by-model split, and by-folder list for both.
+private func dollars(_ v: Double) -> String {
+    "$" + v.formatted(.number.precision(.fractionLength(0)).locale(Locale(identifier: "en_US")))
+}
+
+private func tokenLabel(_ t: Int64) -> String {
+    if t >= 1_000_000 { return String(format: "%.1fM", Double(t) / 1_000_000) }
+    if t >= 1_000 { return String(format: "%.0fK", Double(t) / 1_000) }
+    return "\(t)"
+}
+
+private func rangeLabel(_ range: InsightsRange, firstDay: String?) -> String {
+    switch range {
+    case .last7: return "last 7 days"
+    case .last30: return "last 30 days"
+    case .all:
+        guard let day = firstDay.flatMap(CostScanner.dayFormatter.date(from:)) else { return "all logs" }
+        return "since " + day.formatted(.dateTime.day().month(.abbreviated).year())
+    }
+}
+
+/// "Claude $X · Codex $Y", only when both tools have logs.
+private struct CostBreakdown: View {
+    let summary: CostSummary
+    @Environment(\.colorScheme) private var colorScheme
+
+    var body: some View {
+        if let claude = summary.claude, let codex = summary.codex {
+            Text("Claude \(dollars(claude)) · Codex \(dollars(codex))")
+                .font(.system(size: 11))
+                .monospacedDigit()
+                .lineLimit(1)
+                .foregroundStyle(Color.textMuted(colorScheme))
+        }
+    }
+}
+
+private var noLogsMessage: String {
+    let paths = [AppPaths.claudeLogs, AppPaths.codexLogs].map { ($0.path as NSString).abbreviatingWithTildeInPath }
+    return "No logs found. Looked in \(paths.joined(separator: " and "))"
+}
+
+/// Local-only spend breakdown — Claude from CostScanner's cache, Codex from CodexCostScanner's.
+/// The 7D/30D/All pills scope the chart, headline total, by-model split, and by-folder list.
 private struct InsightsView: View {
     let model: UsageModel
     @Environment(\.colorScheme) private var colorScheme
     @State private var range: InsightsRange = .all
-
-    private static let moneyFormatter: NumberFormatter = {
-        let f = NumberFormatter()
-        f.numberStyle = .decimal
-        f.maximumFractionDigits = 0
-        f.groupingSeparator = ","
-        return f
-    }()
-    private func money(_ v: Double) -> String { "$" + (Self.moneyFormatter.string(from: NSNumber(value: v)) ?? "0") }
-    private func tokenLabel(_ t: Int64) -> String {
-        if t >= 1_000_000 { return String(format: "%.1fM", Double(t) / 1_000_000) }
-        if t >= 1_000 { return String(format: "%.0fK", Double(t) / 1_000) }
-        return "\(t)"
-    }
 
     private var claude: CostScanner.Insights? { model.insightsByRange[range] }
     private var codex: CodexCostScanner.Insights? { model.codexInsightsByRange[range] }
@@ -608,24 +634,27 @@ private struct InsightsView: View {
     var body: some View {
         VStack(alignment: .leading, spacing: 14) {
             rangeRow
-            if let claude {
-                headline(claude)
-                claudeSpendChart(claude.dailyLast30)
-                byModel(claude.byModel)
-                byFolder(claude.topProjects)
-                if let codex, !codex.byModel.isEmpty {
-                    Rectangle().fill(Color.hairline(colorScheme)).frame(height: 1)
+            if let summary = model.costSummary(range), summary.hasData {
+                headline(summary)
+                if let claude, claude.hasData {
+                    claudeSpendChart(claude.dailyLast30)
+                    byModel(claude.byModel)
+                    byFolder(claude.topProjects)
+                }
+                if let codex, codex.hasData {
+                    if summary.claude != nil {
+                        Rectangle().fill(Color.hairline(colorScheme)).frame(height: 1)
+                    }
                     codexSection(codex)
                 }
             } else {
-                Text(model.isCostComputing ? "computing…" : "no cost data yet")
+                Text(model.costSummary(range) != nil ? noLogsMessage : model.isCostComputing ? "computing…" : "no cost data yet")
                     .font(.system(size: 12))
                     .foregroundStyle(Color.textMuted(colorScheme))
                     .frame(maxWidth: .infinity, alignment: .center)
                     .padding(.vertical, 24)
             }
         }
-        .task(id: range) { await model.loadInsights(for: range) }
     }
 
     private var rangeRow: some View {
@@ -637,17 +666,15 @@ private struct InsightsView: View {
         }
     }
 
-    private func headline(_ claude: CostScanner.Insights) -> some View {
-        let bothPriced = codex?.allPriced == true
-        let combined = bothPriced ? claude.rangeTotal + (codex?.rangeTotalUSD ?? 0) : claude.rangeTotal
-        let label = bothPriced ? "\(range.label) total (claude + codex)" : "\(range.label) total"
-        return VStack(alignment: .leading, spacing: 2) {
-            Text(label)
+    private func headline(_ summary: CostSummary) -> some View {
+        VStack(alignment: .leading, spacing: 2) {
+            Text(rangeLabel(range, firstDay: summary.firstDay))
                 .font(.system(size: 11))
                 .foregroundStyle(Color.textMuted(colorScheme))
-            Text(money(combined))
+            Text(dollars(summary.total))
                 .font(.system(size: 24, weight: .semibold, design: .serif))
                 .foregroundStyle(Color.textPrimary(colorScheme))
+            CostBreakdown(summary: summary)
         }
     }
 
@@ -660,7 +687,7 @@ private struct InsightsView: View {
                     .font(.system(size: 12))
                     .foregroundStyle(Color.textMuted(colorScheme))
                 Spacer()
-                Text("\(money(maxCost))/bucket")
+                Text("\(dollars(maxCost))/bucket")
                     .font(.system(size: 10))
                     .monospacedDigit()
                     .foregroundStyle(Color.textMuted(colorScheme))
@@ -696,7 +723,7 @@ private struct InsightsView: View {
                             .foregroundStyle(Color.textPrimary(colorScheme))
                             .frame(width: 90, alignment: .leading)
                         BarView(pct: Int((m.costUSD / maxCost * 100).rounded()), color: .statusGreen, height: 6)
-                        Text(money(m.costUSD))
+                        Text(dollars(m.costUSD))
                             .font(.system(size: 12))
                             .monospacedDigit()
                             .foregroundStyle(Color.textPrimary(colorScheme))
@@ -721,7 +748,7 @@ private struct InsightsView: View {
                             .font(.system(size: 12))
                             .foregroundStyle(Color.textPrimary(colorScheme))
                         Spacer()
-                        Text(money(p.costUSD))
+                        Text(dollars(p.costUSD))
                             .font(.system(size: 12))
                             .monospacedDigit()
                             .foregroundStyle(Color.textPrimary(colorScheme))
@@ -735,12 +762,7 @@ private struct InsightsView: View {
     private func codexSection(_ codex: CodexCostScanner.Insights) -> some View {
         VStack(alignment: .leading, spacing: 14) {
             codexSpendChart(codex.dailyLast30)
-            codexByModel(codex.byModel, allPriced: codex.allPriced)
-            if !codex.allPriced {
-                Text("pricing unverified for some models in your Codex logs — token counts only")
-                    .font(.system(size: 10))
-                    .foregroundStyle(Color.textMuted(colorScheme))
-            }
+            codexByModel(codex.byModel)
         }
     }
 
@@ -773,7 +795,7 @@ private struct InsightsView: View {
         }
     }
 
-    private func codexByModel(_ models: [CodexCostScanner.ModelTokens], allPriced: Bool) -> some View {
+    private func codexByModel(_ models: [CodexCostScanner.ModelTokens]) -> some View {
         let maxTokens = max(models.map(\.tokens).max() ?? 0, 1)
         return VStack(alignment: .leading, spacing: 8) {
             Text("Codex · by model")
@@ -787,7 +809,7 @@ private struct InsightsView: View {
                             .foregroundStyle(Color.textPrimary(colorScheme))
                             .frame(width: 90, alignment: .leading)
                         BarView(pct: Int((Double(m.tokens) / Double(maxTokens) * 100).rounded()), color: .statusGreen, height: 6)
-                        Text(allPriced ? money(m.usd ?? 0) : tokenLabel(m.tokens))
+                        Text(m.usd == 0 && m.unpriced > 0 ? tokenLabel(m.tokens) : dollars(m.usd))
                             .font(.system(size: 12))
                             .monospacedDigit()
                             .foregroundStyle(Color.textPrimary(colorScheme))
@@ -840,10 +862,6 @@ struct PopoverContentView: View {
         return f
     }()
 
-    private func money(_ v: Double) -> String {
-        "$" + (Self.costFormatter.string(from: NSNumber(value: v)) ?? "0")
-    }
-
     var body: some View {
         VStack(alignment: .leading, spacing: 14) {
             headerRow
@@ -875,7 +893,6 @@ struct PopoverContentView: View {
             }
         }
         .onAppear { Task { await model.refreshOnPopoverOpen() } }
-        .task(id: heroRange) { await model.loadInsights(for: heroRange) }
     }
 
     // MARK: Header
@@ -917,18 +934,29 @@ struct PopoverContentView: View {
 
     private var heroLeft: some View {
         VStack(alignment: .leading, spacing: 6) {
-            Text(heroCaption)
+            Text(rangeLabel(heroRange, firstDay: heroSummary?.firstDay))
                 .font(.system(size: 12))
                 .lineLimit(1)
                 .foregroundStyle(Color.textMuted(colorScheme))
             costDisplay
+            if let summary = heroSummary {
+                CostBreakdown(summary: summary)
+                if !summary.unpriced.isEmpty {
+                    Text("+ \(tokenLabel(summary.unpriced.values.reduce(0, +))) tokens on models without a known price")
+                        .font(.system(size: 10))
+                        .fixedSize(horizontal: false, vertical: true)
+                        .foregroundStyle(Color.textMuted(colorScheme))
+                        .help(summary.unpriced.keys.sorted().joined(separator: ", "))
+                }
+            }
             HStack(spacing: 6) {
                 ForEach(InsightsRange.allCases, id: \.self) { r in
                     RangePill(title: r.label, isActive: heroRange == r) { heroRange = r }
                 }
             }
-            if let today = model.todayCostUSD, today > 0 {
-                Text("today \(money(today))")
+            let today = (model.todayCostUSD ?? 0) + (model.codexTodayCostUSD ?? 0)
+            if today > 0 {
+                Text("today \(dollars(today))")
                     .font(.system(size: 11))
                     .monospacedDigit()
                     .lineLimit(1)
@@ -936,10 +964,10 @@ struct PopoverContentView: View {
             }
             HStack(spacing: 4) {
                 Image(systemName: "checkmark.seal")
-                Text("computed locally")
+                Text("local estimate at API prices, not a charge")
+                    .fixedSize(horizontal: false, vertical: true)
             }
             .font(.system(size: 11))
-            .lineLimit(1)
             .foregroundStyle(Color.textMuted(colorScheme))
         }
         // Takes the remainder after heroRight's fixed width — was starved by heroRight's old
@@ -947,24 +975,16 @@ struct PopoverContentView: View {
         .frame(maxWidth: .infinity, alignment: .leading)
     }
 
-    // All → the model's running total (unscoped scan); 7D/30D → the matching cached Insights
-    // aggregate, already computed for the Insights tab — hero just reads it, lazily loaded via
-    // .task(id: heroRange) so switching pills doesn't re-scan anything.
-    private var heroCost: Double? {
-        heroRange == .all ? model.costUSD : model.insightsByRange[heroRange]?.rangeTotal
-    }
-
-    private var heroCaption: String {
-        switch heroRange {
-        case .all: return "API-equivalent · all time"
-        case .last30: return "· last 30 days"
-        case .last7: return "· last 7 days"
-        }
-    }
+    private var heroSummary: CostSummary? { model.costSummary(heroRange) }
 
     @ViewBuilder
     private var costDisplay: some View {
-        if let cost = heroCost {
+        if let summary = heroSummary, !summary.hasData {
+            Text(noLogsMessage)
+                .font(.system(size: 11))
+                .fixedSize(horizontal: false, vertical: true)
+                .foregroundStyle(Color.textMuted(colorScheme))
+        } else if let cost = heroSummary?.total {
             // "$" and the numeral composed as one Text via string interpolation so they share a
             // real baseline (was a hand-tuned .baselineOffset guess that left a floating gap).
             // Verified worst case "$99,999" (110pt numeral + 10pt sign) fits the 184pt column at

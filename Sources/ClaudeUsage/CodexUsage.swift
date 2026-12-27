@@ -28,7 +28,7 @@ enum CodexFetcher {
     }()
 
     private static func newestSessionFile() -> URL? {
-        let root = FileManager.default.homeDirectoryForCurrentUser.appendingPathComponent(".codex/sessions")
+        let root = AppPaths.codexLogs
         guard let enumerator = FileManager.default.enumerator(
             at: root,
             includingPropertiesForKeys: [.contentModificationDateKey],
@@ -125,7 +125,7 @@ enum CodexFetcher {
     }
 
     private static func authToken() -> String? {
-        let path = FileManager.default.homeDirectoryForCurrentUser.appendingPathComponent(".codex/auth.json")
+        let path = AppPaths.codexHome.appendingPathComponent("auth.json")
         guard let data = try? Data(contentsOf: path),
               let obj = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
               let tokens = obj["tokens"] as? [String: Any],

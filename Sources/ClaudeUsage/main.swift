@@ -2,9 +2,9 @@ import Foundation
 import SwiftUI
 import AppKit
 
-// --selftest: offline assert-based check of hue(for:) and SampleStore.sessionETA against
-// synthetic data. No network, no filesystem writes (sessionETA takes samples in-memory, doesn't
-// go through SampleStore.append/load). Exits 0 on all-pass, 1 on any failure.
+// --selftest: offline assert-based check of hue(for:), SampleStore.sessionETA and the cost
+// scanners against synthetic data. No network; writes only fixtures in a temp folder it removes.
+// Exits 0 on all-pass, 1 on any failure.
 if CommandLine.arguments.contains("--selftest") {
     var failures = 0
     func check(_ name: String, _ pass: Bool) {
@@ -55,6 +55,137 @@ if CommandLine.arguments.contains("--selftest") {
     check("state selection picks 'caps ~HH:mm' when the projected cap lands before the window's reset", shouldShowETA(etaBeforeReset, resetsAt: laterReset) == true)
     check("state selection picks 'well within pace' when slope is too flat to project (no eta)", shouldShowETA(nil, resetsAt: laterReset) == false)
 
+
+    // Cost accuracy — fixtures in a temp folder only, never real logs.
+    let tmp = FileManager.default.temporaryDirectory.appendingPathComponent("tokenburn-selftest-\(UUID().uuidString)")
+    func close(_ a: Double?, _ b: Double) -> Bool { a.map { abs($0 - b) < 1e-9 } ?? false }
+
+    let million = 1_000_000
+    func usage(_ i: Int = 0, _ o: Int = 0, read: Int = 0, w5: Int = 0, w1: Int = 0, extra: [String: Any] = [:]) -> [String: Any] {
+        ["input_tokens": i, "output_tokens": o, "cache_read_input_tokens": read,
+         "cache_creation_input_tokens": w5 + w1,
+         "cache_creation": ["ephemeral_5m_input_tokens": w5, "ephemeral_1h_input_tokens": w1]]
+            .merging(extra) { $1 }
+    }
+    // model: input, 5m write, 1h write, cache read, output
+    let rows: [(String, Double, Double, Double, Double, Double)] = [
+        ("fable-5-2", 8, 10, 16, 0.20, 40), ("mythos-5-2", 8, 10, 16, 0.20, 40),
+        ("fable-5-1", 10, 12.50, 20, 0.25, 50), ("mythos-5-1", 10, 12.50, 20, 0.25, 50),
+        ("fable-5", 10, 12.50, 20, 1, 50), ("mythos-5", 10, 12.50, 20, 1, 50),
+        ("opus-5-6", 4, 5, 8, 0.20, 20), ("opus-5-5", 4, 5, 8, 0.20, 20),
+        ("opus-5", 5, 6.25, 10, 0.50, 25), ("opus-4-8", 5, 6.25, 10, 0.50, 25), ("opus-4-7", 5, 6.25, 10, 0.50, 25),
+        ("opus-4-6", 5, 6.25, 10, 0.50, 25), ("opus-4-5", 5, 6.25, 10, 0.50, 25),
+        ("opus-4-1", 15, 18.75, 30, 1.50, 75), ("opus-4", 15, 18.75, 30, 1.50, 75),
+        ("sonnet-5-6", 2, 2.50, 4, 0.10, 10), ("sonnet-5-5", 2, 2.50, 4, 0.10, 10), ("sonnet-5", 2, 2.50, 4, 0.20, 10),
+        ("sonnet-4-6", 3, 3.75, 6, 0.30, 15), ("sonnet-4-5", 3, 3.75, 6, 0.30, 15), ("sonnet-4", 3, 3.75, 6, 0.30, 15),
+        ("haiku-4-5", 1, 1.25, 2, 0.10, 5),
+    ]
+    for (m, i, w5, w1, read, o) in rows {
+        let id = "claude-" + m
+        check("price \(m): input, output, cache read, 5m and 1h write",
+              close(CostScanner.cost(usage: usage(million), model: id), i)
+              && close(CostScanner.cost(usage: usage(0, million), model: id), o)
+              && close(CostScanner.cost(usage: usage(read: million), model: id), read)
+              && close(CostScanner.cost(usage: usage(w5: million), model: id), w5)
+              && close(CostScanner.cost(usage: usage(w1: million), model: id), w1))
+    }
+    let haiku = "claude-haiku-5-5"
+    check("haiku 5.5 at exactly 100k prompt uses the small tier",
+          close(CostScanner.cost(usage: usage(20_000, 10_000, read: 40_000, w5: 30_000, w1: 10_000), model: haiku),
+                (20_000 * 0.10 + 10_000 * 0.50 + 40_000 * 0.01 + 30_000 * 0.125 + 10_000 * 0.20) / 1e6))
+    check("haiku 5.5 over 100k prompt uses the large tier",
+          close(CostScanner.cost(usage: usage(20_001, 10_000, read: 40_000, w5: 30_000, w1: 10_000), model: haiku),
+                (20_001 * 0.50 + 10_000 * 2.50 + 40_000 * 0.05 + 30_000 * 0.625 + 10_000 * 1) / 1e6))
+    check("fast mode", close(CostScanner.cost(usage: usage(million, million, read: million, extra: ["speed": "fast"]), model: "claude-opus-5"), 61))
+    check("inference_geo us is 1.1x", close(CostScanner.cost(usage: usage(0, million, extra: ["inference_geo": "us"]), model: "claude-opus-4-8"), 27.5))
+    check("web search is $10 per 1,000",
+          close(CostScanner.cost(usage: usage(extra: ["server_tool_use": ["web_search_requests": 1000]]), model: "claude-opus-4-8"), 10))
+    check("unknown Claude model gives no dollars", CostScanner.cost(usage: usage(million, million), model: "claude-nova-9") == nil)
+    check("model id normalisation", [
+        ("claude-opus-4-1-20250805", "opus-4-1"), ("us.anthropic.claude-sonnet-4-5-20250929-v1:0", "sonnet-4-5"),
+        ("claude-opus-5-5[1m]", "opus-5-5"), ("claude-haiku-4-5@20251001", "haiku-4-5"),
+        ("claude-opus-4-0", "opus-4"), ("claude-sonnet-4-0", "sonnet-4"), ("claude-opus-4-20250514", "opus-4"),
+    ].allSatisfy { CostScanner.normalizedModel($0.0) == $0.1 })
+
+    let stamp = ISO8601DateFormatter()
+    stamp.formatOptions = [.withInternetDateTime, .withFractionalSeconds]
+    func ago(_ days: Int) -> String { stamp.string(from: Date().addingTimeInterval(Double(-days) * 86400)) }
+    func json(_ obj: [String: Any]) -> Data { try! JSONSerialization.data(withJSONObject: obj) + Data("\n".utf8) }
+    func request(_ id: String, _ output: Int, model: String = "claude-opus-4-8", ts: String? = nil) -> Data {
+        json(["timestamp": ts ?? ago(0), "requestId": "req" + id,
+              "message": ["id": "msg" + id, "model": model, "usage": usage(0, output)]])
+    }
+    func write(_ path: String, _ data: Data) {
+        let url = tmp.appendingPathComponent(path)
+        try! FileManager.default.createDirectory(at: url.deletingLastPathComponent(), withIntermediateDirectories: true)
+        try! data.write(to: url)
+    }
+    func claude(_ name: String, _ files: [String: Data]) -> (result: CostScanner.Result, cache: URL) {
+        for (path, data) in files { write("\(name)/\(path)", data) }
+        let cache = tmp.appendingPathComponent("\(name).json")
+        return (CostScanner.scan(root: tmp.appendingPathComponent(name), cacheURL: cache), cache)
+    }
+
+    check("growing multi-line output counts once, at its highest",
+          close(claude("grow", ["p/a.jsonl": request("g", 10) + request("g", 5000) + request("g", 200)]).result.totalUSD, 0.125))
+    check("same request in two files counts once",
+          close(claude("dup", ["p/a.jsonl": request("d", million), "q/b.jsonl": request("d", million)]).result.totalUSD, 25))
+    let badLine = Data("{\"usage\":\"".utf8) + Data([0xFF, 0xFE]) + Data("\"}\n".utf8)
+    check("invalid UTF-8 line doesn't drop the file",
+          close(claude("utf8", ["p/a.jsonl": request("u1", million) + badLine + request("u2", million)]).result.totalUSD, 50))
+    let plain = claude("nofrac", ["p/a.jsonl": request("n", million, ts: ISO8601DateFormatter().string(from: Date()))])
+    check("timestamp without fraction is dated", close(CostScanner.insights(range: .last7, cacheURL: plain.cache)?.rangeTotal, 25))
+
+    // Six folders and six models so both "other" rows appear; ages spread across the three ranges.
+    var spread: [String: Data] = [:]
+    let models = ["opus-5", "opus-4-8", "opus-4-7", "sonnet-5", "sonnet-4-6", "haiku-4-5"]
+    for (n, m) in models.enumerated() {
+        spread["proj\(n)/a.jsonl"] = request("s\(n)", million, model: "claude-" + m, ts: ago([0, 3, 10, 20, 45, 100][n]))
+    }
+    spread["proj0/unknown.jsonl"] = request("x", 500, model: "claude-nova-9")
+    let many = claude("spread", spread)
+    check("unknown model is reported as unpriced tokens", many.result.unpriced == ["nova-9": 500])
+    for (range, expected) in [(InsightsRange.last7, 50.0), (.last30, 85.0), (.all, 105.0)] {
+        let i = CostScanner.insights(range: range, cacheURL: many.cache)
+        check("Claude \(range.label) total matches its by-model and by-folder rows",
+              close(i?.rangeTotal, expected)
+              && close(i?.byModel.reduce(0) { $0 + $1.costUSD }, expected)
+              && close(i?.topProjects.reduce(0) { $0 + $1.costUSD }, expected))
+    }
+
+    func event(_ input: Int, _ cached: Int, _ output: Int, total: Int, daysAgo: Int = 0) -> Data {
+        json(["timestamp": ago(daysAgo), "type": "event_msg", "payload": ["type": "token_count", "info": [
+            "last_token_usage": ["input_tokens": input, "cached_input_tokens": cached, "output_tokens": output],
+            "total_token_usage": ["total_tokens": total]]]])
+    }
+    func context(_ model: String) -> Data { json(["type": "turn_context", "payload": ["model": model]]) }
+    func codex(_ name: String, _ files: [String: Data]) -> (result: CodexCostScanner.Result, cache: URL) {
+        for (path, data) in files { write("\(name)/\(path)", data) }
+        let cache = tmp.appendingPathComponent("\(name).json")
+        return (CodexCostScanner.scan(root: tmp.appendingPathComponent(name), cacheURL: cache), cache)
+    }
+    let turn = event(250_000, 100_000, 25_000, total: 1)
+    check("Codex repeated event counts once", close(codex("repeat", ["a.jsonl": context("gpt-5.5") + turn + turn]).result.totalUSD, 1.55))
+    check("Codex long context at exactly 272k is short rate",
+          close(CodexCostScanner.cost(input: 272_000, cachedInput: 0, output: 0, model: "gpt-5.5"), 1.36))
+    check("Codex long context above 272k: 2x input and cached, 1.5x output",
+          close(CodexCostScanner.cost(input: 300_000, cachedInput: 100_000, output: 10_000, model: "gpt-5.5"), 2 + 0.1 + 0.45))
+    check("gpt-5.6 is priced as gpt-5.6-sol",
+          close(CodexCostScanner.cost(input: 1000, cachedInput: 0, output: 1000, model: "gpt-5.6"), 0.035))
+    let mixed = codex("mixed", [
+        "a.jsonl": context("gpt-5.5") + turn + event(100_000, 0, 0, total: 2, daysAgo: 10) + event(100_000, 0, 0, total: 3, daysAgo: 45),
+        "b.jsonl": context("gpt-mystery") + event(900, 0, 100, total: 1),
+        "c.jsonl": event(40, 0, 10, total: 1),
+    ])
+    check("unpriced Codex models don't hide priced ones",
+          close(mixed.result.totalUSD, 2.55) && mixed.result.unpriced == ["gpt-mystery": 1000, "unknown model": 50])
+    for (range, expected) in [(InsightsRange.last7, 1.55), (.last30, 2.05), (.all, 2.55)] {
+        let i = CodexCostScanner.insights(range: range, cacheURL: mixed.cache)
+        check("Codex \(range.label) total matches its rows",
+              close(i?.rangeTotalUSD, expected) && close(i?.byModel.reduce(0) { $0 + $1.usd }, expected))
+    }
+
+    try? FileManager.default.removeItem(at: tmp)
     exit(failures == 0 ? 0 : 1)
 }
 
@@ -65,15 +196,14 @@ if CommandLine.arguments.contains("--print-cost") {
     let result = CostScanner.scan(forceFull: true)
     let codexResult = CodexCostScanner.scan(forceFull: true)
     let elapsed = Date().timeIntervalSince(start)
-    print("total: $\(String(format: "%.2f", result.totalUSD))")
+    print("total: $\(String(format: "%.4f", result.totalUSD))")
     print("files: \(result.fileCount)")
     print("lines: \(result.lineCount)")
-    if codexResult.allPriced {
-        print("codex: \(codexResult.totalTokens) tokens, $\(String(format: "%.2f", codexResult.totalUSD))")
-    } else {
-        print("codex: \(codexResult.totalTokens) tokens (pricing unverified for some models — no $ total)")
-    }
+    print("codex: \(codexResult.totalTokens) tokens, $\(String(format: "%.4f", codexResult.totalUSD))")
     print("codex files: \(codexResult.fileCount)")
+    for (model, tokens) in result.unpriced.merging(codexResult.unpriced, uniquingKeysWith: +).sorted(by: { $0.key < $1.key }) {
+        print("unpriced: \(model) \(tokens) tokens")
+    }
     print(String(format: "elapsed: %.1fs", elapsed))
     exit(0)
 }

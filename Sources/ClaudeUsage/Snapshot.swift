@@ -27,12 +27,7 @@ private struct WidgetSnapshot: Codable {
 }
 
 enum SnapshotStore {
-    private static let primaryURL: URL = {
-        let base = FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask)[0]
-            .appendingPathComponent("ClaudeUsage", isDirectory: true)
-        try? FileManager.default.createDirectory(at: base, withIntermediateDirectories: true)
-        return base.appendingPathComponent("snapshot.json")
-    }()
+    private static let primaryURL = AppPaths.support.appendingPathComponent("snapshot.json")
 
     // iCloud provisions this directory itself once Scriptable is installed — never create it here.
     private static let scriptableDir = FileManager.default.homeDirectoryForCurrentUser
