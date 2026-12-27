@@ -11,7 +11,7 @@ labels: bug
 
 **macOS version** (Settings → General → About):
 
-**TokenBurn version / commit**:
+**TokenBurn version** (`brew list --versions tokenburn`; for a manual build, the commit):
 
 **Steps to reproduce**
 

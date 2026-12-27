@@ -1,3 +1,4 @@
+import CryptoKit
 import Foundation
 import Observation
 import SwiftUI
@@ -64,11 +65,13 @@ enum LimitsDisplay {
         return .withinPace
     }
 
-    /// What the menu bar gauge and hero ring show, and when it was true. Without Claude limits
-    /// (Codex-only, API key) that is the most-used Codex window, under its own name.
-    static func headline(_ claude: [UsageWindow], claudeAsOf: Date?, codex: [CodexWindow], codexAsOf: Date?,
+    /// What the menu bar gauge and hero ring show, and when it was true. Without a Claude
+    /// login (Codex-only, API key) that is the most-used Codex window, under its own name. With a
+    /// login but no figures, nothing: a Codex number there would read as the Claude session.
+    static func headline(_ claude: [UsageWindow], claudeAsOf: Date?, noLogin: Bool, codex: [CodexWindow], codexAsOf: Date?,
                          now: Date) -> (window: UsageWindow?, asOf: Date?) {
         if !claude.isEmpty { return (headline(claude, now: now), claudeAsOf) }
+        guard noLogin else { return (nil, nil) }
         let named = codex.map { UsageWindow(id: "codex:\($0.id)", label: "Codex · \($0.label.lowercased())",
                                             utilization: $0.usedPercent, resetsAt: $0.resetsAt) }
         return (headline(named, now: now), codexAsOf)
@@ -137,18 +140,26 @@ enum UsageFetcher {
         return (token, planLabel(from: oauth), Date(timeIntervalSince1970: expiresAt.doubleValue / 1000))
     }
 
+    /// Claude Code files its login per config folder: the name carries a hash of CLAUDE_CONFIG_DIR
+    /// when that is set. No fallback to the plain name, which may be another account.
+    static func keychainService(env: [String: String] = ProcessInfo.processInfo.environment) -> String {
+        let plain = "Claude Code-credentials"
+        guard let dir = env["CLAUDE_CONFIG_DIR"], !dir.isEmpty else { return plain }
+        return plain + "-" + SHA256.hash(data: Data(dir.utf8)).prefix(4).map { String(format: "%02x", $0) }.joined()
+    }
+
     private static func keychainData() -> Data? {
         let process = Process()
         process.executableURL = URL(fileURLWithPath: "/usr/bin/security")
-        process.arguments = ["find-generic-password", "-s", "Claude Code-credentials", "-w"]
+        process.arguments = ["find-generic-password", "-s", keychainService(), "-w"]
         let outPipe = Pipe()
         process.standardOutput = outPipe
-        process.standardError = Pipe()
+        process.standardError = FileHandle.nullDevice
         do {
             try process.run()
+            let data = outPipe.fileHandleForReading.readDataToEndOfFile()   // before waiting: a full pipe blocks the child
             process.waitUntilExit()
-            guard process.terminationStatus == 0 else { return nil }
-            return outPipe.fileHandleForReading.readDataToEndOfFile()
+            return process.terminationStatus == 0 ? data : nil
         } catch {
             return nil
         }
@@ -364,7 +375,8 @@ struct CostSummary {
     let firstDay: String?
     var claudeFirstDay: String? = nil
     var codexFirstDay: String? = nil
-    var total: Double { (claude ?? 0) + (codex ?? 0) }
+    /// The headline: the sum of the per-tool figures as shown, so the screen adds up.
+    var total: Double { (claude ?? 0).rounded() + (codex ?? 0).rounded() }
     var hasData: Bool { claude != nil || codex != nil }
 }
 
@@ -417,9 +429,9 @@ final class UsageModel {
     }
 
     /// Full refresh incl. the (expensive) local cost scan — only from the manual refresh button.
-    /// Always forces, ignoring the 429 backoff and the popover-open debounce.
+    /// Ignores the popover-open debounce, but not the 429 backoff.
     func manualRefresh() async {
-        await refresh()
+        await refresh(claude: !isInBackoff)
         await refreshCost()
     }
 
@@ -506,7 +518,7 @@ final class UsageModel {
     }
 
     var headline: (window: UsageWindow?, asOf: Date?) {
-        LimitsDisplay.headline(windows, claudeAsOf: lastFetchDate, codex: codexWindows, codexAsOf: codexAsOf, now: now)
+        LimitsDisplay.headline(windows, claudeAsOf: lastFetchDate, noLogin: errorIsNoLogin, codex: codexWindows, codexAsOf: codexAsOf, now: now)
     }
 
     private func tick() {
@@ -519,7 +531,8 @@ final class UsageModel {
     /// (%, dimmed, menu bar appearance) to avoid re-rendering when nothing changed.
     private func updateGaugeImage() {
         let (window, asOf) = headline
-        guard window != nil else {
+        // The flame is for no login and nothing to show; a login without figures gets the "—" gauge.
+        guard window != nil || !errorIsNoLogin else {
             gaugeImage = nil
             lastRenderedGauge = nil
             return
@@ -550,6 +563,7 @@ final class UsageModel {
     }
 
     func refresh(claude: Bool = true) async {
+        guard !isFetching else { return }   // one at a time
         isFetching = true
         defer { isFetching = false }
         lastAttemptDate = Date()
@@ -575,7 +589,8 @@ final class UsageModel {
 
     private func refreshClaude() async {
         do {
-            let (token, source, plan) = try UsageFetcher.getToken()
+            // Off the main actor: the keychain lookup runs a subprocess that can wait on a prompt.
+            let (token, source, plan) = try await Task.detached { try UsageFetcher.getToken() }.value
             tokenSource = source
             claudePlan = plan
             let obj = try await UsageFetcher.fetchUsage(token: token)

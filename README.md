@@ -14,7 +14,7 @@ brew install tokenburn
 
 Homebrew refuses formulae from a tap you haven't trusted, hence the `brew trust` line.
 
-This builds TokenBurn from source on your machine (there is no signed download yet), which needs macOS 15.6 or later with Swift 6.2 (see Requirements). The app is put in `$(brew --prefix)/opt/tokenburn/TokenBurn.app`, and the `tokenburn` command starts it. It has no Dock icon; look in the menu bar. To have it in your Applications folder, link it there:
+This builds TokenBurn from source on your machine (there is no signed download yet), so it needs what Requirements lists. The app is put in `$(brew --prefix)/opt/tokenburn/TokenBurn.app`, and the `tokenburn` command starts it. It has no Dock icon; look in the menu bar. To have it in your Applications folder, link it there:
 
 ```
 ln -s "$(brew --prefix)/opt/tokenburn/TokenBurn.app" /Applications/TokenBurn.app
@@ -23,7 +23,6 @@ ln -s "$(brew --prefix)/opt/tokenburn/TokenBurn.app" /Applications/TokenBurn.app
 ### Manual build (fallback)
 
 ```
-# needs macOS 15.6 or later with Swift 6.2
 git clone https://github.com/dethok/tokenburn.git
 cd tokenburn
 bash build.sh
@@ -33,10 +32,29 @@ This builds the app and installs it to `~/Applications/TokenBurn.app`. Launch it
 
 ## Requirements
 
-- To run: macOS 14+. macOS 26+ gets the Liquid Glass panel; 14 and 15 get a dark `NSVisualEffectView` panel instead. It has not been run on 14 or 15 yet, so [file an issue](https://github.com/dethok/tokenburn/issues) if something looks off.
-- To build (Homebrew and manual installs both build from source): Swift 6.2, which means Xcode 26 or Command Line Tools 26 (`xcode-select --install`). Those need macOS 15.6 or later.
+- Installing needs macOS 15.6 or later with Swift 6.2, because it builds from source. Swift 6.2 comes with Xcode 26 or Command Line Tools 26 (`xcode-select --install`).
+- macOS 26+ gets the Liquid Glass panel; macOS 15 gets a dark `NSVisualEffectView` panel. It has not been run on 15 yet, so [file an issue](https://github.com/dethok/tokenburn/issues) if something looks off.
 - For Claude limits: a Claude subscription login through Claude Code. API-key users get cost estimates but no limits.
 - Codex CLI login is optional, for Codex limits.
+
+## What the menu bar shows
+
+- A number: the percentage used of your Claude session limit (or your most-used limit when there is no session window). Without a Claude login it is your most-used Codex limit. It dims when the figure is more than 15 minutes old.
+- "—": no current figure, for example right after a reset or when a fetch failed.
+- A flame: no limits to show (no Claude subscription login and no Codex limit data).
+
+## Upgrading
+
+1. `brew upgrade tokenburn`
+2. Quit TokenBurn and open it again.
+3. If you use the iPhone widget, copy the widget script again (see below).
+4. Check that Launch at Login is still ticked.
+
+## Uninstalling
+
+1. Untick Launch at Login, then quit TokenBurn.
+2. `brew uninstall tokenburn`, and remove `/Applications/TokenBurn.app` if you linked it. For a manual build, delete `~/Applications/TokenBurn.app`.
+3. Optional: delete its data folder, `~/Library/Application Support/TokenBurn`.
 
 ## How cost is calculated
 
@@ -83,7 +101,7 @@ It works via [Scriptable](https://scriptable.app), a free iOS app. On each refre
 **Setup:**
 
 1. Install [Scriptable](https://apps.apple.com/app/scriptable/id1405459188) on your iPhone and open it once with iCloud enabled.
-2. Copy `widget/TokenBurn.js` from this repo into iCloud Drive → Scriptable.
+2. Save [TokenBurn.js](https://raw.githubusercontent.com/dethok/tokenburn/main/widget/TokenBurn.js) into iCloud Drive → Scriptable.
 3. Add a Scriptable widget to your home screen and choose the `TokenBurn` script.
 
 Small and medium widget sizes are both supported.

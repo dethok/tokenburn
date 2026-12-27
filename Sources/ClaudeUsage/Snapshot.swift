@@ -7,7 +7,7 @@ import Foundation
 private struct SnapshotWindow: Codable {
     let id: String
     let label: String
-    let usedPct: Double?   // omitted once the reset has passed: the old figure is no longer real
+    let usedPct: Double    // always written: hand-copied widget scripts show NaN% without it
     let resetsAt: Date?
 }
 
@@ -48,7 +48,7 @@ enum SnapshotStore {
     }()
 
     /// generatedAt is when the limits were last true, not when the file was written (1970 = never).
-    /// Windows whose reset has passed stay, without usedPct, so the widget can say why. A tool with
+    /// Windows whose reset has passed stay (the widget goes by resetsAt and says why). A tool with
     /// no limits right now (offline or logged out at launch) keeps the `previous` file's for a day,
     /// under their own older time, so costs stay current without hiding or freshening old limits.
     static func payload(claudePlan: String?, codexPlan: String?, claudeWindows: [UsageWindow], codexWindows: [CodexWindow],
@@ -57,16 +57,14 @@ enum SnapshotStore {
         typealias Tool = (windows: [SnapshotWindow], asOf: Date?, plan: String?)
         func current(_ new: Tool, else old: Tool?) -> Tool {
             guard new.windows.isEmpty, let old, let asOf = old.asOf, now.timeIntervalSince(asOf) < 86400 else { return new }
-            return (old.windows.map { w in
-                SnapshotWindow(id: w.id, label: w.label, usedPct: w.resetsAt.map { $0 <= now } == true ? nil : w.usedPct, resetsAt: w.resetsAt)
-            }, asOf, old.plan)
+            return (old.windows, asOf, old.plan)
         }
         let old = previous.flatMap { try? decoder.decode(WidgetSnapshot.self, from: $0) }
         let claude = current((
-            claudeWindows.map { SnapshotWindow(id: $0.id, label: $0.label, usedPct: $0.isExpired(now) ? nil : $0.utilization, resetsAt: $0.resetsAt) },
+            claudeWindows.map { SnapshotWindow(id: $0.id, label: $0.label, usedPct: $0.utilization, resetsAt: $0.resetsAt) },
             claudeAsOf, claudePlan), else: old.map { ($0.claude, $0.claudeAsOf, $0.claudePlan) })
         let codex = current((
-            codexWindows.map { SnapshotWindow(id: $0.id, label: $0.label, usedPct: $0.isExpired(now) ? nil : $0.usedPercent, resetsAt: $0.resetsAt) },
+            codexWindows.map { SnapshotWindow(id: $0.id, label: $0.label, usedPct: $0.usedPercent, resetsAt: $0.resetsAt) },
             codexAsOf, codexPlan), else: old.map { ($0.codex, $0.codexAsOf, $0.codexPlan) })
         return try? encoder.encode(WidgetSnapshot(
             generatedAt: (claude.windows.isEmpty ? codex.asOf : claude.asOf) ?? Date(timeIntervalSince1970: 0),

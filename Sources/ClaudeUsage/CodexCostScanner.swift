@@ -173,9 +173,8 @@ enum CodexCostScanner {
         var id: String { model }; let model: String; let tokens: Int64; let usd: Double; let unpriced: Int64
         var showsTokens: Bool { usd == 0 && unpriced > 0 }   // no price: the row is labelled in tokens
 
-        /// Bar length in the same unit as the row's label.
+        /// Bar length, by dollars. Rows without a price get no bar.
         func barFraction(in models: [ModelTokens]) -> Double {
-            if showsTokens { return Double(tokens) / Double(max(models.map(\.tokens).max() ?? 0, 1)) }
             let top = models.map(\.usd).max() ?? 0
             return top > 0 ? usd / top : 0
         }

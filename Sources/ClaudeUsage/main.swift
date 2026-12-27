@@ -108,9 +108,9 @@ if CommandLine.arguments.contains("--selftest") {
     let snapIso = ISO8601DateFormatter()
     let old1 = snap([window("session", 83, -60), window("weekly_all", 20, 86400)], asOf: hourAgo)
     check("snapshot is stamped with the last success, not now", old1["generatedAt"] as? String == snapIso.string(from: hourAgo))
-    check("snapshot keeps a window past its reset, without its percentage",
-          (old1["claude"] as? [[String: Any]])?.map { $0["usedPct"] as? Double } == [nil, 20]
-          && (old1["codex"] as? [[String: Any]])?.map { $0["usedPct"] == nil } == [true])
+    check("snapshot always writes usedPct, also past the reset",
+          (old1["claude"] as? [[String: Any]])?.map { $0["usedPct"] as? Double } == [83, 20]
+          && (old1["codex"] as? [[String: Any]])?.map { $0["usedPct"] as? Double } == [50])
     check("snapshot carries each tool's own time",
           old1["claudeAsOf"] as? String == snapIso.string(from: hourAgo) && old1["codexAsOf"] as? String == snapIso.string(from: now))
     func offline(cost: Double, previous: Data?, at time: Date) -> (data: Data, json: [String: Any]) {
@@ -125,7 +125,7 @@ if CommandLine.arguments.contains("--selftest") {
     let kept = offline(cost: 7, previous: good, at: now.addingTimeInterval(1200)).json
     let keptWindows = kept["claude"] as? [[String: Any]] ?? []
     check("a failed launch keeps the last limits under their own time, with today's cost updated",
-          keptWindows.count == 2 && keptWindows.first?["usedPct"] == nil && keptWindows.last?["usedPct"] as? Double == 20
+          keptWindows.count == 2 && keptWindows.first?["usedPct"] as? Double == 40 && keptWindows.last?["usedPct"] as? Double == 20
           && kept["claudeAsOf"] as? String == snapIso.string(from: hourAgo) && kept["generatedAt"] as? String == snapIso.string(from: hourAgo)
           && (kept["costTodayUSD"] as? [String: Any])?["claude"] as? Double == 7)
     check("kept limits are dropped after a day", (offline(cost: 1, previous: good, at: now.addingTimeInterval(90000)).json["claude"] as? [Any])?.isEmpty == true)
@@ -142,12 +142,37 @@ if CommandLine.arguments.contains("--selftest") {
     // Headline source: Claude when it has limits, else the most-used Codex window.
     let cx = [CodexWindow(id: "Session (5h)", label: "Session (5h)", usedPercent: 20, resetsAt: now.addingTimeInterval(3600)),
               CodexWindow(id: "Weekly", label: "Weekly", usedPercent: 60, resetsAt: now.addingTimeInterval(86400))]
-    let codexHead = LimitsDisplay.headline([], claudeAsOf: nil, codex: cx, codexAsOf: hourAgo, now: now)
-    check("no Claude limits: most-used Codex window, its label and its age",
+    let codexHead = LimitsDisplay.headline([], claudeAsOf: nil, noLogin: true, codex: cx, codexAsOf: hourAgo, now: now)
+    check("no Claude login: most-used Codex window, its label and its age",
           codexHead.window?.label == "Codex · weekly" && codexHead.asOf == hourAgo && codexHead.window?.isSession == false)
     check("Claude limits win over Codex",
-          LimitsDisplay.headline([window("session", 5, 3600)], claudeAsOf: now, codex: cx, codexAsOf: hourAgo, now: now).window?.id == "session")
-    check("no limits at all: no headline", LimitsDisplay.headline([], claudeAsOf: nil, codex: [], codexAsOf: nil, now: now).window == nil)
+          LimitsDisplay.headline([window("session", 5, 3600)], claudeAsOf: now, noLogin: false, codex: cx, codexAsOf: hourAgo, now: now).window?.id == "session")
+    check("no limits at all: no headline", LimitsDisplay.headline([], claudeAsOf: nil, noLogin: true, codex: [], codexAsOf: nil, now: now).window == nil)
+    check("a Claude login with no figures never borrows a Codex one",
+          LimitsDisplay.headline([], claudeAsOf: nil, noLogin: false, codex: cx, codexAsOf: now, now: now).window == nil)
+
+    check("keychain name carries the config folder's hash, only when one is set",
+          UsageFetcher.keychainService(env: [:]) == "Claude Code-credentials"
+          && UsageFetcher.keychainService(env: ["CLAUDE_CONFIG_DIR": "/tmp/example/claude-config"]) == "Claude Code-credentials-0422d97e")
+
+    func liveWindow(_ pct: Int, _ seconds: Int) -> String { "{\"used_percent\":\(pct),\"limit_window_seconds\":\(seconds),\"reset_at\":2000000000}" }
+    let extraLimits = "\"additional_rate_limits\":[{\"limit_name\":\"x\",\"rate_limit\":{\"primary_window\":\(liveWindow(99, 604800))}}]"
+    func parsesTo(_ body: String, _ expected: [Double]) -> Bool {
+        (0..<200).allSatisfy { _ in
+            CodexFetcher.parseLive(try! JSONSerialization.jsonObject(with: Data(body.utf8))).map(\.usedPercent) == expected
+        }
+    }
+    check("live Codex reads the account's windows, not an additional weekly one",
+          parsesTo("{\"plan_type\":\"plus\",\(extraLimits),\"rate_limit\":{\"primary_window\":\(liveWindow(10, 18000)),\"secondary_window\":\(liveWindow(20, 604800))}}", [10, 20]))
+    check("unfamiliar live schema: fixed order, additional limits skipped",
+          parsesTo("{\(extraLimits),\"b\":\(liveWindow(2, 604800)),\"a\":\(liveWindow(1, 604800))}", [1]))
+
+    check("rounded rows add up to the rounded total",
+          roundedShares([1.4, 1.4, 1.4], total: 4.2) == [2, 1, 1] && roundedShares([0.6, 0.6], total: 1.2) == [1, 0]
+          && roundedShares([], total: 0).isEmpty
+          && CostSummary(claude: 3560.6, codex: 226.6, unpriced: [:], firstDay: nil).total == 3788)
+    check("hero heading says what the figure is",
+          costHeading("since 28 Nov 2026") == "API cost since 28 Nov 2026" && costHeading("last 7 days") == "API cost, last 7 days")
     check("live needs a success within 15 minutes and no window waiting",
           LimitsDisplay.status(lastSuccess: now.addingTimeInterval(-16 * 60), failed: false, now: now).hasPrefix("as of ")
           && LimitsDisplay.status(lastSuccess: now, failed: false, waiting: true, now: now).hasPrefix("as of "))
@@ -313,9 +338,9 @@ if CommandLine.arguments.contains("--selftest") {
     let longAll = CodexCostScanner.insights(range: .all, cacheURL: long.cache)!
     check("100 days of Codex chart by week, keeping every token",
           longAll.dailyLast30.count <= 16 && longAll.dailyLast30.reduce(0) { $0 + $1.tokens } == 9_100_000)
-    check("unpriced model sorts last and its bar follows tokens",
+    check("unpriced model sorts last and gets no bar",
           longAll.byModel.map(\.model) == ["gpt-5.5", "gpt-mystery"]
-          && longAll.byModel.map { $0.barFraction(in: longAll.byModel) } == [1, 1])
+          && longAll.byModel.map { $0.barFraction(in: longAll.byModel) } == [1, 0])
     typealias MT = CodexCostScanner.ModelTokens
     let bars = [MT(model: "a", tokens: 10, usd: 8, unpriced: 0), MT(model: "b", tokens: 1000, usd: 2, unpriced: 0)]
     check("bar length follows dollars, not tokens", bars.map { $0.barFraction(in: bars) } == [1, 0.25])

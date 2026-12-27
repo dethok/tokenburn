@@ -175,6 +175,15 @@ func shouldShowETA(_ eta: Date?, resetsAt: Date?) -> Bool {
     return eta < resetsAt
 }
 
+/// Whole dollars for a tool's rows that add up to its shown figure (largest remainder).
+func roundedShares(_ values: [Double], total: Double) -> [Double] {
+    var shares = values.map { $0.rounded(.down) }
+    let spare = Int(total.rounded() - shares.reduce(0, +))
+    let byRemainder = values.indices.sorted { values[$0] - shares[$0] > values[$1] - shares[$1] }
+    for i in byRemainder.prefix(max(0, spare)) { shares[i] += 1 }
+    return shares
+}
+
 /// Spend chart bar width and gap: `count` bars never exceed `width`, however long the history.
 func barLayout(width: CGFloat, count: Int) -> (bar: CGFloat, gap: CGFloat) {
     let slot = width / CGFloat(max(count, 1))
@@ -184,7 +193,6 @@ func barLayout(width: CGFloat, count: Int) -> (bar: CGFloat, gap: CGFloat) {
 
 let etaTooltip = "Projected time your session limit reaches 100% at the current burn rate (based on the last 45 minutes). Shown only when that would happen before the session resets."
 
-let paceOkTooltip = "At the current burn rate you won't hit the session limit before it resets — nothing to worry about."
 
 
 // MARK: - Components
@@ -604,7 +612,7 @@ private struct RangePill: View {
 }
 
 private func dollars(_ v: Double) -> String {
-    "$" + v.formatted(.number.precision(.fractionLength(0)).locale(Locale(identifier: "en_US")))
+    "$" + v.rounded().formatted(.number.precision(.fractionLength(0)).locale(Locale(identifier: "en_US")))
 }
 
 private func tokenLabel(_ t: Int64) -> String {
@@ -625,6 +633,11 @@ private func rangeLabel(_ range: InsightsRange, firstDay: String?) -> String {
 
 /// "Claude $X · Codex $Y", only when both tools have logs. In the All range, when their logs start
 /// on different days, one line each with its own start date.
+/// Hero heading: what the big figure is, and for when.
+func costHeading(_ range: String) -> String {
+    range.hasPrefix("since ") ? "API cost \(range)" : "API cost, \(range)"
+}
+
 func breakdownText(_ summary: CostSummary, range: InsightsRange) -> String? {
     guard let claude = summary.claude, let codex = summary.codex else { return nil }
     let parts = ["Claude \(dollars(claude))", "Codex \(dollars(codex))"]
@@ -672,8 +685,8 @@ private struct InsightsView: View {
             if let summary = model.costSummary(range), summary.hasData {
                 if let claude, claude.hasData {
                     claudeSpendChart(claude.dailyLast30)
-                    byModel(claude.byModel)
-                    byFolder(claude.topProjects)
+                    byModel(claude.byModel, total: claude.rangeTotal)
+                    byFolder(claude.topProjects, total: claude.rangeTotal)
                 }
                 if let codex, codex.hasData {
                     if summary.claude != nil {
@@ -727,21 +740,22 @@ private struct InsightsView: View {
         }
     }
 
-    private func byModel(_ models: [CostScanner.ModelCost]) -> some View {
+    private func byModel(_ models: [CostScanner.ModelCost], total: Double) -> some View {
         let maxCost = max(models.map(\.costUSD).max() ?? 0, 0.01)
+        let shares = roundedShares(models.map(\.costUSD), total: total)
         return VStack(alignment: .leading, spacing: 8) {
             Text("By model")
                 .font(.system(size: 12))
                 .foregroundStyle(Color.textMuted(colorScheme))
             VStack(spacing: 6) {
-                ForEach(models) { m in
+                ForEach(Array(zip(models, shares)), id: \.0.id) { m, share in
                     HStack(spacing: 8) {
                         Text(m.model)
                             .font(.system(size: 12))
                             .foregroundStyle(Color.textPrimary(colorScheme))
                             .frame(width: 90, alignment: .leading)
                         BarView(pct: Int((m.costUSD / maxCost * 100).rounded()), color: .statusGreen, height: 6)
-                        Text(dollars(m.costUSD))
+                        Text(dollars(share))
                             .font(.system(size: 12))
                             .monospacedDigit()
                             .foregroundStyle(Color.textPrimary(colorScheme))
@@ -754,19 +768,20 @@ private struct InsightsView: View {
 
     // "By folder" — attribution is by working directory, not a real project registry; family-
     // grouped in CostScanner (alias table + hyphen-prefix clustering) before this ever sees it.
-    private func byFolder(_ projects: [CostScanner.ProjectCost]) -> some View {
-        VStack(alignment: .leading, spacing: 8) {
+    private func byFolder(_ projects: [CostScanner.ProjectCost], total: Double) -> some View {
+        let shares = roundedShares(projects.map(\.costUSD), total: total)
+        return VStack(alignment: .leading, spacing: 8) {
             Text("By folder")
                 .font(.system(size: 12))
                 .foregroundStyle(Color.textMuted(colorScheme))
             VStack(spacing: 6) {
-                ForEach(projects) { p in
+                ForEach(Array(zip(projects, shares)), id: \.0.id) { p, share in
                     HStack {
                         Text(p.name)
                             .font(.system(size: 12))
                             .foregroundStyle(Color.textPrimary(colorScheme))
                         Spacer()
-                        Text(dollars(p.costUSD))
+                        Text(dollars(share))
                             .font(.system(size: 12))
                             .monospacedDigit()
                             .foregroundStyle(Color.textPrimary(colorScheme))
@@ -780,7 +795,7 @@ private struct InsightsView: View {
     private func codexSection(_ codex: CodexCostScanner.Insights) -> some View {
         VStack(alignment: .leading, spacing: 14) {
             codexSpendChart(codex.dailyLast30)
-            codexByModel(codex.byModel)
+            codexByModel(codex.byModel, total: codex.rangeTotalUSD)
         }
     }
 
@@ -788,24 +803,33 @@ private struct InsightsView: View {
         spendChart("Codex · tokens", days.map { ($0.day, Double($0.tokens)) }, peak: { tokenLabel(Int64($0)) })
     }
 
-    private func codexByModel(_ models: [CodexCostScanner.ModelTokens]) -> some View {
+    private func codexByModel(_ models: [CodexCostScanner.ModelTokens], total: Double) -> some View {
+        let shares = roundedShares(models.map(\.usd), total: total)
         return VStack(alignment: .leading, spacing: 8) {
             Text("Codex · by model")
                 .font(.system(size: 12))
                 .foregroundStyle(Color.textMuted(colorScheme))
             VStack(spacing: 6) {
-                ForEach(models) { m in
+                ForEach(Array(zip(models, shares)), id: \.0.id) { m, share in
                     HStack(spacing: 8) {
                         Text(m.model)
                             .font(.system(size: 12))
                             .foregroundStyle(Color.textPrimary(colorScheme))
                             .frame(width: 90, alignment: .leading)
-                        BarView(pct: Int((m.barFraction(in: models) * 100).rounded()), color: .statusGreen, height: 6)
-                        Text(m.showsTokens ? tokenLabel(m.tokens) : dollars(m.usd))
-                            .font(.system(size: 12))
-                            .monospacedDigit()
-                            .foregroundStyle(Color.textPrimary(colorScheme))
-                            .frame(width: 52, alignment: .trailing)
+                        if m.showsTokens {   // no price: no bar to compare with the dollar rows
+                            Spacer()
+                            Text("\(tokenLabel(m.tokens)) tokens")
+                                .font(.system(size: 12))
+                                .monospacedDigit()
+                                .foregroundStyle(Color.textPrimary(colorScheme))
+                        } else {
+                            BarView(pct: Int((m.barFraction(in: models) * 100).rounded()), color: .statusGreen, height: 6)
+                            Text(dollars(share))
+                                .font(.system(size: 12))
+                                .monospacedDigit()
+                                .foregroundStyle(Color.textPrimary(colorScheme))
+                                .frame(width: 52, alignment: .trailing)
+                        }
                     }
                 }
             }
@@ -934,7 +958,7 @@ struct PopoverContentView: View {
 
     private var heroLeft: some View {
         VStack(alignment: .leading, spacing: 6) {
-            Text(rangeLabel(heroRange, firstDay: heroSummary?.firstDay))
+            Text(costHeading(rangeLabel(heroRange, firstDay: heroSummary?.firstDay)))
                 .font(.system(size: 12))
                 .lineLimit(1)
                 .foregroundStyle(Color.textMuted(colorScheme))
@@ -1024,6 +1048,12 @@ struct PopoverContentView: View {
                     .foregroundStyle(Color.statusAmber)
             }
             HeroRingGauge(pct: pct, pacePct: isSession && pct != nil ? expectedPct(resetsAt: w?.resetsAt, windowDays: 5.0 / 24.0) : nil)
+            if w == nil && model.windows.isEmpty && model.codexWindows.isEmpty {
+                Text("no limits to show")
+                    .font(.system(size: 11))
+                    .fixedSize(horizontal: false, vertical: true)
+                    .foregroundStyle(Color.textMuted(colorScheme))
+            }
             if let w {
                 // "NN% left" merged into the reset line; pace note below. Verified real
                 // word-wrap: worst case "100% left · resets 23:59 · in 23h 59m" needs exactly 2
@@ -1052,35 +1082,21 @@ struct PopoverContentView: View {
                 .font(.system(size: 11))
                 .foregroundStyle(Color.statusRed)
         case .caps(let eta):
-            // Short form ("limit ~HH:mm") — "at this pace," doesn't fit the 120pt column
-            // and truncated with an ellipsis; the ⓘ-adjacent pace context is obvious
-            // without it. Verified: all HH:mm boundary values render at the same 67pt
-            // (monospaced digits), comfortably under the column.
-            HStack(spacing: 3) {
-                Text("limit ~\(hhmmFormatter.string(from: eta))")
-                    .font(.system(size: 11))
-                    .monospacedDigit()
-                    .lineLimit(1)
-                    .foregroundStyle(Color.textMuted(colorScheme))
-                Image(systemName: "info.circle")
-                    .font(.system(size: 10))
-                    .foregroundStyle(Color.textMuted(colorScheme))
-                    .help(etaTooltip)
+            // Two short lines: one sentence doesn't fit the 120pt column.
+            VStack(alignment: .leading, spacing: 1) {
+                HStack(spacing: 3) {
+                    Text("limit hit ~\(hhmmFormatter.string(from: eta))")
+                        .monospacedDigit()
+                        .lineLimit(1)
+                    Image(systemName: "info.circle")
+                        .font(.system(size: 10))
+                        .help(etaTooltip)
+                }
+                Text("at this rate")
             }
-        case .withinPace:
-            HStack(spacing: 3) {
-                Image(systemName: "checkmark")
-                    .font(.system(size: 10))
-                Text("well within pace")
-                    .font(.system(size: 11))
-                    .lineLimit(1)
-                Image(systemName: "info.circle")
-                    .font(.system(size: 10))
-                    .foregroundStyle(Color.textMuted(colorScheme))
-                    .help(paceOkTooltip)
-            }
-            .foregroundStyle(Color.statusGreen.opacity(0.7))
-        case .none:
+            .font(.system(size: 11))
+            .foregroundStyle(Color.textMuted(colorScheme))
+        case .withinPace, .none:
             EmptyView()
         }
     }
@@ -1131,7 +1147,7 @@ struct PopoverContentView: View {
     // MARK: Codex section
 
     private var codexStatus: (text: String, color: Color) {
-        guard let source = model.codexSource else { return ("—", Color.textMuted(colorScheme)) }
+        guard let source = model.codexSource else { return ("no data", Color.textMuted(colorScheme)) }
         var failed = false
         if case .localLog = source { failed = true }
         let text = LimitsDisplay.status(lastSuccess: model.codexAsOf, failed: failed,
@@ -1141,7 +1157,8 @@ struct PopoverContentView: View {
 
     @ViewBuilder
     private var codexBlock: some View {
-        if !model.codexWindows.isEmpty {
+        // Codex logs but no limit figures yet still gets its heading, not a silently missing section.
+        if !model.codexWindows.isEmpty || model.costSummary(.all)?.codex != nil {
             Rectangle().fill(Color.hairline(colorScheme)).frame(height: 1)
             VStack(alignment: .leading, spacing: 10) {
                 SectionHeader(
@@ -1155,7 +1172,12 @@ struct PopoverContentView: View {
                 // Same mini-card style as Claude's weekly tiles. The usual case is a single
                 // (weekly) window — spans the full panel width instead of sitting half-width
                 // and alone in a 2-col grid. 2+ windows keep the 2-col grid.
-                if model.codexWindows.count == 1, let w = model.codexWindows.first {
+                if model.codexWindows.isEmpty {
+                    Text("No Codex limit data yet. Use Codex once to load it.")
+                        .font(.system(size: 11))
+                        .fixedSize(horizontal: false, vertical: true)
+                        .foregroundStyle(Color.textMuted(colorScheme))
+                } else if model.codexWindows.count == 1, let w = model.codexWindows.first {
                     MiniCard(
                         label: w.label.lowercased(),
                         pct: codexPct(w),

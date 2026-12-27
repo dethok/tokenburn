@@ -82,17 +82,30 @@ enum CodexFetcher {
         dict["used_percent"] != nil && (effectiveWindowMinutes(dict) != nil || effectiveResetsAtRaw(dict) != nil)
     }
 
-    /// Live endpoint's schema is undocumented — walk the whole tree; any window-shaped dict
-    /// (nested under primary/primary_window/secondary/rate_limit, or anywhere else) is picked up.
+    /// Fallback for an unfamiliar live schema: any window-shaped dict, keys in a fixed order.
+    /// `additional_rate_limits` are per-feature limits, not the account's.
     private static func findWindows(_ obj: Any, into windows: inout [CodexWindow], seen: inout Set<String>) {
         if let dict = obj as? [String: Any] {
             if isWindowDict(dict), let w = window(from: dict), seen.insert(w.id).inserted {
                 windows.append(w)
             }
-            for value in dict.values { findWindows(value, into: &windows, seen: &seen) }
+            for key in dict.keys.sorted() where key != "additional_rate_limits" {
+                findWindows(dict[key]!, into: &windows, seen: &seen)
+            }
         } else if let arr = obj as? [Any] {
             for value in arr { findWindows(value, into: &windows, seen: &seen) }
         }
+    }
+
+    /// The account's windows are rate_limit.primary_window / secondary_window.
+    static func parseLive(_ obj: Any) -> [CodexWindow] {
+        let limit = (obj as? [String: Any])?["rate_limit"] as? [String: Any]
+        var windows = ["primary_window", "secondary_window"].compactMap { (limit?[$0] as? [String: Any]).flatMap(window) }
+        if windows.isEmpty {
+            var seen = Set<String>()
+            findWindows(obj, into: &windows, seen: &seen)
+        }
+        return windows
     }
 
     private static func findPlanType(_ obj: Any) -> String? {
@@ -130,9 +143,7 @@ enum CodexFetcher {
               let http = response as? HTTPURLResponse, (200..<300).contains(http.statusCode),
               let parsed = try? JSONSerialization.jsonObject(with: data) else { return nil }
 
-        var windows: [CodexWindow] = []
-        var seen = Set<String>()
-        findWindows(parsed, into: &windows, seen: &seen)
+        let windows = parseLive(parsed)
         guard !windows.isEmpty else { return nil }
 
         return CodexUsage(windows: windows, planType: findPlanType(parsed), source: .live)

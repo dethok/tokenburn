@@ -48,16 +48,15 @@ function pick(windows, re) {
 
 // Fraction of the window already elapsed (0..1), from its reset time; null off-window.
 function elapsedFrac(win, windowMs) {
-  if (!win || !win.resetsAt) return null;
+  if (!win || !win.resetsAt || !windowMs) return null;
   const start = Date.parse(win.resetsAt) - windowMs;
   const f = (Date.now() - start) / windowMs;
   return f > 0 && f <= 1 ? f : null;
 }
 
-// Its reset has passed (the Mac then omits usedPct): the old percentage is for a
-// window that no longer exists.
+// Its reset has passed: the percentage belongs to a window that no longer exists.
 function isExpired(win) {
-  return !!(win && (win.usedPct == null || (win.resetsAt && Date.parse(win.resetsAt) <= Date.now())));
+  return !!(win && win.resetsAt && Date.parse(win.resetsAt) <= Date.now());
 }
 
 // Minutes since one tool's limits were last true; older snapshots only have generatedAt.
@@ -65,7 +64,28 @@ function ageMin(status, tool) {
   return (Date.now() - Date.parse(status[`${tool}AsOf`] || status.generatedAt)) / 60000;
 }
 
-// elapsed% of the window minus used% — positive = under pace, negative = over.
+// The hero ring shows Claude's session; with no Claude limits at all, the most-used
+// Codex window (still running ones first), as the Mac does.
+function heroOf(status) {
+  const claude = status.claude || [];
+  const codex = status.codex || [];
+  if (claude.length || !codex.length) {
+    return { tool: "claude", win: pick(claude, /session|five_hour/i), windowMs: SESSION_MS };
+  }
+  const running = codex.filter((w) => !isExpired(w));
+  const win = (running.length ? running : codex).reduce((a, b) => (b.usedPct > a.usedPct ? b : a));
+  const windowMs = /week/i.test(win.label) ? WEEK_MS : /session/i.test(win.label) ? SESSION_MS : null;
+  return { tool: "codex", win, windowMs, label: `Codex · ${win.label.toLowerCase()}` };
+}
+
+// The Mac's pace words and thresholds.
+function paceWords(delta) {
+  if (delta > 3) return { text: `${delta}% under pace`, color: GREEN_DIM };
+  if (delta < -3) return { text: `${-delta}% ahead of pace`, color: AMBER };
+  return { text: "on pace", color: GRAY };
+}
+
+// elapsed% of the window minus used% — positive = under pace, negative = ahead.
 function paceDelta(win, windowMs) {
   const f = elapsedFrac(win, windowMs);
   if (f == null) return null;
@@ -274,19 +294,11 @@ function addWindowRow(col, label, win, windowMs, barWidth, staleMin = 0) {
   const pace = expired ? null : paceDelta(win, windowMs);
   if (pace != null) {
     sub.addSpacer(4);
-    const pt = sub.addText(pace >= 0 ? `${pace}% under pace` : `${-pace}% over pace`);
+    const words = paceWords(pace);
+    const pt = sub.addText(words.text);
     pt.font = Font.mediumSystemFont(8.5);
-    pt.textColor = pace >= 0 ? GREEN_DIM : AMBER;
+    pt.textColor = words.color;
   }
-}
-
-function sessionPaceLine(session) {
-  if (session.usedPct >= 100) return { text: "limit reached", color: AMBER };
-  const pace = paceDelta(session, SESSION_MS);
-  if (pace == null) return null;
-  if (pace >= 10) return { text: "✓ well within pace", color: GREEN_DIM };
-  if (pace >= 0) return { text: "✓ on pace", color: GREEN_DIM };
-  return { text: `▲ ${-pace}% over pace`, color: AMBER };
 }
 
 function setupWidget() {
@@ -313,18 +325,24 @@ function setupWidget() {
 }
 
 function sessionColumn(col, status, ringSize) {
-  const session = pick(status.claude, /session|five_hour/i);
+  const { tool, win: session, windowMs, label } = heroOf(status);
   const expired = isExpired(session);
   const used = session && !expired ? session.usedPct : null;
 
-  const ring = col.addImage(ringImage(ringSize, used, GREEN, elapsedFrac(session, SESSION_MS)));
+  const ring = col.addImage(ringImage(ringSize, used, GREEN, elapsedFrac(session, windowMs)));
   ring.imageSize = new Size(ringSize, ringSize);
 
+  if (label) {
+    col.addSpacer(3);
+    const name = col.addText(label);
+    name.font = Font.mediumSystemFont(9.5);
+    name.textColor = Color.white();
+  }
   col.addSpacer(4);
   if (used == null) {
     const why = expired
       ? "reset, waiting for update"
-      : (status.claude || []).length ? "no session data" : "not connected";
+      : (status[tool] || []).length ? "no session data" : "not connected";
     const t = col.addText(why);
     t.font = Font.systemFont(9.5);
     t.textColor = GRAY;
@@ -343,7 +361,8 @@ function sessionColumn(col, status, ringSize) {
       l2.font = Font.mediumSystemFont(9.5);
       l2.textColor = Color.white();
     }
-    const pace = sessionPaceLine(session);
+    const delta = paceDelta(session, windowMs);
+    const pace = session.usedPct >= 100 ? { text: "limit reached", color: AMBER } : delta == null ? null : paceWords(delta);
     if (pace) {
       col.addSpacer(2);
       const pl = col.addText(pace.text);
@@ -358,11 +377,12 @@ function buildSmall(status) {
   bg(w);
   const head = w.addStack();
   head.centerAlignContent();
-  const t = head.addText("🔥 Session");
+  const tool = heroOf(status).tool;
+  const t = head.addText(tool === "claude" ? "🔥 Session" : "🔥 TokenBurn");
   t.font = Font.boldSystemFont(11);
   t.textColor = Color.white();
   head.addSpacer();
-  addFreshnessDot(head, status, "claude");
+  addFreshnessDot(head, status, tool);
   w.addSpacer(4);
   const col = w.addStack();
   col.layoutVertically();

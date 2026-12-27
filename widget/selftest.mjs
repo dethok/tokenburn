@@ -127,9 +127,25 @@ assert.ok(oldClaude.includes("stale 180m") && !oldClaude.some((s) => s.startsWit
 const legacy = await texts(JSON.parse(stale), "medium");
 assert.ok(legacy.includes("stale 180m") && legacy.some((s) => s.startsWith("stale 180m ·")), "fallback to generatedAt");
 
-// A window the Mac sent without usedPct: reset, waiting.
-const noPct = ({ usedPct, ...w }) => w;
-const waiting = await texts({ ...base, claude: base.claude.map(noPct), codex: base.codex.map(noPct) }, "medium");
+// A window past its reset (usedPct still sent): reset, waiting.
+const past = (w) => ({ ...w, resetsAt: ago(1) });
+const waiting = await texts({ ...base, claude: base.claude.map(past), codex: base.codex.map(past) }, "medium");
 assert.ok(waiting.filter((s) => s.includes("reset, waiting for update")).length === 4, "every row says waiting");
 assert.ok(!waiting.some((s) => /NaN|undefined|no session data|^\d+%/.test(s)), `got ${waiting.join(" | ")}`);
-console.log("selftest: 17/17 OK");
+
+// No Claude limits: the ring takes the most-used Codex window, labelled and dated.
+const cx = [{ ...base.codex[0], id: "Session (5h)", label: "Session (5h)", usedPct: 2, resetsAt: new Date(now + 3600e3).toISOString() }, base.codex[0]];
+for (const family of ["small", "medium"]) {
+  const t = await texts({ ...base, claude: [], codex: cx, codexAsOf: ago(180) }, family);
+  assert.ok(t.includes("4") && t.includes("Codex · weekly") && t.includes("stale 180m"), `${family}: ${t.join(" | ")}`);
+  assert.ok(!t.includes("not connected") && !t.includes("no session data"), `${family}: ${t.join(" | ")}`);
+}
+
+// The Mac's pace words.
+const weekAt = (usedPct) => ({ ...base, claude: [{ ...base.claude[1], usedPct, resetsAt: new Date(now + 3.5 * 86400e3).toISOString() }], codex: [] });
+for (const [used, words] of [[30, "20% under pace"], [51, "on pace"], [70, "20% ahead of pace"]]) {
+  assert.ok((await texts(weekAt(used), "medium")).includes(words), words);
+}
+const all = [...(await texts(base, "medium")), ...(await texts(base, "small"))];
+assert.ok(!all.some((s) => /over pace|well within/.test(s)), "old pace words gone");
+console.log("selftest: 23/23 OK");
