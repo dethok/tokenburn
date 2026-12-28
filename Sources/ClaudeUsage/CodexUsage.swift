@@ -29,7 +29,7 @@ enum CodexFetcher {
     }()
 
     static func newestSessionFile(under root: URL = AppPaths.codexLogs) -> URL? {
-        (LogReader.files(under: root) ?? []).max { $0.mtime < $1.mtime }?.url
+        LogReader.list(root).files.max { $0.mtime < $1.mtime }?.url
     }
 
     /// Depth-first search for a "rate_limits" key anywhere in a decoded JSON line.

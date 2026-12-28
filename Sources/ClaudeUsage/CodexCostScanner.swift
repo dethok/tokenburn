@@ -241,11 +241,11 @@ enum CodexCostScanner {
         var result = Result()
         var files: [(key: String, file: LogReader.File)] = []
         func list(_ folder: URL, prefix: String) {
-            if let found = LogReader.files(under: folder) {
-                files += found.map { (key: prefix + $0.path, file: $0) }
-            } else {   // keep its last figures, retry next scan
-                newCache.merge(cache.filter { $0.key.hasPrefix("archived/") == !prefix.isEmpty }) { $1 }
-            }
+            let (found, unreadable) = LogReader.list(folder)
+            files += found.map { (key: prefix + $0.path, file: $0) }
+            newCache.merge(cache.filter { entry in
+                entry.key.hasPrefix("archived/") == !prefix.isEmpty && unreadable.contains { entry.key.hasPrefix(prefix + $0) }
+            }) { $1 }
         }
         list(root, prefix: "")
         // Archiving a chat moves it next door.
@@ -326,7 +326,7 @@ enum CodexCostScanner {
 
         let sorted = models.filter { $0.key != webSearchRow }.map { ModelTokens(model: $0.key, tokens: $0.value.tokens, usd: $0.value.usd, unpriced: $0.value.unpriced) }
             // Priced by dollars, then unpriced by tokens.
-            .sorted { $0.showsTokens != $1.showsTokens ? $1.showsTokens : ($0.usd, $0.tokens) > ($1.usd, $1.tokens) }
+            .sorted { $0.showsTokens != $1.showsTokens ? $1.showsTokens : ($0.usd, $0.tokens, $1.model) > ($1.usd, $1.tokens, $0.model) }
         var byModel = Array(sorted.prefix(4))
         if let search = models[webSearchRow] {
             byModel.append(ModelTokens(model: webSearchRow, tokens: 0, usd: search.usd, unpriced: 0))

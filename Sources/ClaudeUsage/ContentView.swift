@@ -689,7 +689,7 @@ private struct InsightsView: View {
                     byFolder(claude.topProjects, total: claude.rangeTotal)
                 }
                 if let codex, codex.hasData {
-                    if summary.claude != nil {
+                    if claude?.hasData == true {
                         Rectangle().fill(Color.hairline(colorScheme)).frame(height: 1)
                     }
                     codexSection(codex)
@@ -1006,6 +1006,10 @@ struct PopoverContentView: View {
             Text(noLogsMessage)
                 .font(.system(size: 11))
                 .fixedSize(horizontal: false, vertical: true)
+                .foregroundStyle(Color.textMuted(colorScheme))
+        } else if let summary = heroSummary, !summary.hasPrice {
+            Text("no known price yet")
+                .font(.system(size: 14))
                 .foregroundStyle(Color.textMuted(colorScheme))
         } else if let cost = heroSummary?.total {
             // "$" and the numeral composed as one Text via string interpolation so they share a

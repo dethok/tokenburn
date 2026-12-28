@@ -38,19 +38,25 @@ enum AppPaths {
 enum LogReader {
     struct File { let path: String; let url: URL; let size: Int64; let mtime: Double } // path is relative to the root
 
-    /// nil when the folder is there but can't be read: that isn't "no logs".
-    static func files(under root: URL) -> [File]? {
-        let root = root.resolvingSymlinksInPath()
-        if FileManager.default.fileExists(atPath: root.path), !FileManager.default.isReadableFile(atPath: root.path) { return nil }
-        guard let enumerator = FileManager.default.enumerator(atPath: root.path) else { return [] }
-        var files: [File] = []
-        for case let path as String in enumerator where path.hasSuffix(".jsonl") && !path.hasPrefix(".") && !path.contains("/.") {
+    /// The log files, and the path prefixes of folders that are there but can't be read:
+    /// those aren't "no logs", so a scan keeps their last figures and retries.
+    static func list(_ root: URL) -> (files: [File], unreadable: [String]) {
+        let root = root.resolvingSymlinksInPath(), fm = FileManager.default
+        func blocked(_ path: String) -> Bool { !fm.isReadableFile(atPath: path) || !fm.isExecutableFile(atPath: path) }
+        guard fm.fileExists(atPath: root.path) else { return ([], []) }
+        guard !blocked(root.path), let enumerator = fm.enumerator(atPath: root.path) else { return ([], [""]) }
+        var files: [File] = [], unreadable: [String] = []
+        for case let path as String in enumerator where !path.hasPrefix(".") && !path.contains("/.") {
             let url = root.appendingPathComponent(path)
+            guard path.hasSuffix(".jsonl") else {
+                if blocked(url.path) { unreadable.append(path + "/") }
+                continue
+            }
             guard let v = try? url.resourceValues(forKeys: [.fileSizeKey, .contentModificationDateKey]),
                   let size = v.fileSize, let mtime = v.contentModificationDate else { continue }
             files.append(File(path: path, url: url, size: Int64(size), mtime: mtime.timeIntervalSince1970))
         }
-        return files
+        return (files, unreadable)
     }
 
     /// JSON objects for the lines containing any needle. Splits on raw bytes, so one bad line
@@ -346,11 +352,11 @@ enum CostScanner {
         let cache: [String: CacheEntry] = LogReader.loadCache(cacheURL, version: cacheVersion, root: root) ?? [:]
         var newCache: [String: CacheEntry] = [:]
         var result = Result()
-        let files = LogReader.files(under: root)
-        if files == nil { newCache = cache }   // keep the last figures, retry next scan
-        result.fileCount = files?.count ?? cache.count
+        let (files, unreadable) = LogReader.list(root)
+        newCache = cache.filter { entry in unreadable.contains { entry.key.hasPrefix($0) } }
+        result.fileCount = files.count + newCache.count
 
-        for file in files ?? [] {
+        for file in files {
             if !forceFull, let cached = cache[file.path], cached.size == file.size, cached.mtime == file.mtime {
                 newCache[file.path] = cached
                 continue
@@ -456,10 +462,10 @@ enum CostScanner {
         }
 
         var byModel = modelTotals.filter { $0.key != webSearchRow }.map { ModelCost(model: $0.key, costUSD: $0.value) }
-            .sorted { $0.costUSD > $1.costUSD }.prefix(4).map { $0 }
+            .sorted { ($1.costUSD, $0.model) < ($0.costUSD, $1.model) }.prefix(4).map { $0 }
         if let usd = modelTotals[webSearchRow] { byModel.append(ModelCost(model: webSearchRow, costUSD: usd)) }
         var topProjects = projectTotals.map { ProjectCost(name: $0.key, costUSD: $0.value) }
-            .sorted { $0.costUSD > $1.costUSD }.prefix(5).map { $0 }
+            .sorted { ($1.costUSD, $0.name) < ($0.costUSD, $1.name) }.prefix(5).map { $0 }
         let otherModels = rangeTotal - byModel.reduce(0) { $0 + $1.costUSD }
         if otherModels > 0.005 { byModel.append(ModelCost(model: "other", costUSD: otherModels)) }
         let otherProjects = rangeTotal - topProjects.reduce(0) { $0 + $1.costUSD }

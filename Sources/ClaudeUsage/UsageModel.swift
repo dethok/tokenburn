@@ -383,7 +383,7 @@ enum SampleStore {
 // MARK: - Model
 
 struct CostSummary {
-    let claude: Double?              // nil = no logs for that tool
+    let claude: Double?              // nil = nothing with a price for that tool
     let codex: Double?
     let unpriced: [String: Int64]    // model -> tokens with no known price
     let firstDay: String?
@@ -391,7 +391,23 @@ struct CostSummary {
     var codexFirstDay: String? = nil
     /// The headline: the sum of the per-tool figures as shown, so the screen adds up.
     var total: Double { (claude ?? 0).rounded() + (codex ?? 0).rounded() }
-    var hasData: Bool { claude != nil || codex != nil }
+    var hasPrice: Bool { claude != nil || codex != nil }
+    var hasData: Bool { hasPrice || !unpriced.isEmpty }
+
+    /// Usage only on models without a known price is not "$0".
+    static func priced(_ usd: Double, _ hasData: Bool, _ unpriced: [String: Int64]) -> Double? {
+        hasData && (usd > 0 || unpriced.isEmpty) ? usd : nil
+    }
+}
+
+extension CostSummary {
+    init(_ claude: CostScanner.Insights, _ codex: CodexCostScanner.Insights) {
+        self.init(claude: Self.priced(claude.rangeTotal, claude.hasData, claude.unpriced),
+                  codex: Self.priced(codex.rangeTotalUSD, codex.hasData, codex.unpriced),
+                  unpriced: claude.unpriced.merging(codex.unpriced, uniquingKeysWith: +),
+                  firstDay: [claude.firstDay, codex.firstDay].compactMap { $0 }.min(),
+                  claudeFirstDay: claude.firstDay, codexFirstDay: codex.firstDay)
+    }
 }
 
 @MainActor
@@ -515,8 +531,8 @@ final class UsageModel {
             }.value
             insightsByRange = claude
             codexInsightsByRange = codex
-            todayCostUSD = claude[.last7].flatMap { $0.hasData ? $0.dailyLast30.last?.costUSD : nil }
-            codexTodayCostUSD = codex[.last7].flatMap { $0.hasData ? $0.dailyLast30.last?.usd : nil }
+            todayCostUSD = claude[.last7].flatMap { CostSummary.priced($0.rangeTotal, $0.hasData, $0.unpriced) == nil ? nil : $0.dailyLast30.last?.costUSD }
+            codexTodayCostUSD = codex[.last7].flatMap { CostSummary.priced($0.rangeTotalUSD, $0.hasData, $0.unpriced) == nil ? nil : $0.dailyLast30.last?.usd }
             tick()
             costAsOf = LimitsDisplay.isCostCurrent(started, now: now) ? now : started
         } while !costIsToday
@@ -543,14 +559,7 @@ final class UsageModel {
     func costSummary(_ range: InsightsRange) -> CostSummary? {
         guard range == .all || costIsToday,
               let claude = insightsByRange[range], let codex = codexInsightsByRange[range] else { return nil }
-        return CostSummary(
-            claude: claude.hasData ? claude.rangeTotal : nil,
-            codex: codex.hasData ? codex.rangeTotalUSD : nil,
-            unpriced: claude.unpriced.merging(codex.unpriced, uniquingKeysWith: +),
-            firstDay: [claude.firstDay, codex.firstDay].compactMap { $0 }.min(),
-            claudeFirstDay: claude.firstDay,
-            codexFirstDay: codex.firstDay
-        )
+        return CostSummary(claude, codex)
     }
 
     var headline: (window: UsageWindow?, asOf: Date?) {
