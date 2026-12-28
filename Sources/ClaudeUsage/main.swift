@@ -353,6 +353,197 @@ if CommandLine.arguments.contains("--selftest") {
     check("newest Codex session is found through a symlinked folder",
           CodexFetcher.newestSessionFile(under: tmp.appendingPathComponent("linked/sessions"))?.lastPathComponent == "a.jsonl")
 
+    // Price on the day of use (UTC).
+    func codexAt(_ name: String, _ model: String, _ ts: String) -> Double {
+        codex(name, ["a.jsonl": context(model) + json(["timestamp": ts, "type": "event_msg", "payload": ["type": "token_count", "info": [
+            "last_token_usage": ["input_tokens": 100_000, "cached_input_tokens": 50_000, "output_tokens": 10_000],
+            "total_token_usage": ["total_tokens": 1]]]])]).result.totalUSD
+    }
+    check("gpt-5.6-sol and its alias are priced by the UTC day of use",
+          close(codexAt("sol1", "gpt-5.6-sol", "2026-08-20T23:59:59.000Z"), 0.575)
+          && close(codexAt("sol2", "gpt-5.6", "2026-08-21T00:00:00.000Z"), 0.42)
+          && close(codexAt("sol3", "gpt-5.6-sol", "2026-11-30T23:59:59.000Z"), 0.42)
+          && close(codexAt("sol4", "gpt-5.6", "2026-12-01T00:00:00.000Z"), 0.575))
+    check("gpt-5.6 luna and terra keep their old price before 30 Jul 2026",
+          close(codexAt("luna1", "gpt-5.6-luna", "2026-07-29T23:59:59.000Z"), 0.115)
+          && close(codexAt("luna2", "gpt-5.6-luna", "2026-07-30T00:00:00.000Z"), 0.023)
+          && close(codexAt("terra1", "gpt-5.6-terra", "2026-07-29T23:59:59.000Z"), 0.2875)
+          && close(codexAt("terra2", "gpt-5.6-terra", "2026-07-30T00:00:00.000Z"), 0.23))
+    func readAt(_ name: String, _ ts: String) -> Double {
+        claude(name, ["p/a.jsonl": json(["timestamp": ts, "requestId": "r", "message": ["id": "m", "model": "claude-sonnet-5-5",
+                                                                                      "usage": usage(read: million)]])]).result.totalUSD
+    }
+    check("Sonnet 5.5 cache reads cost 0.20 before 7 Oct 2026, 0.10 from then",
+          close(readAt("s551", "2026-10-06T23:59:59.000Z"), 0.20) && close(readAt("s552", "2026-10-07T00:00:00.000Z"), 0.10))
+    check("Opus 4.8 fast mode is 2x",
+          close(CostScanner.cost(usage: usage(million, million, extra: ["speed": "fast"]), model: "claude-opus-4-8"), 60))
+
+    func oneEach(_ name: String, _ model: String) -> CodexCostScanner.Result {   // 100k fresh, 100k cached, 10k out
+        codex(name, ["a.jsonl": context(model) + event(200_000, 100_000, 10_000, total: 1)]).result
+    }
+    let older: [(String, Double)] = [
+        ("gpt-5.2-codex", 0.175 + 0.0175 + 0.14), ("gpt-5.1-codex", 0.2375), ("gpt-5.1-codex-max", 0.2375),
+        ("gpt-5-codex", 0.2375), ("gpt-5", 0.2375), ("gpt-5.1-codex-mini", 0.0475), ("gpt-5-mini", 0.0475),
+        ("gpt-5-nano", 0.0095), ("codex-mini-latest", 0.15 + 0.0375 + 0.06), ("o3", 0.33), ("o4-mini", 0.1815),
+        ("gpt-5-2025-08-07", 0.2375),
+    ]
+    for (n, row) in older.enumerated() {
+        check("Codex price \(row.0)", close(oneEach("older\(n)", row.0).totalUSD, row.1))
+    }
+
+    func writes(_ name: String, _ model: String) -> Double {   // 100k in, of which 40k cache writes
+        codex(name, ["a.jsonl": context(model) + json(["timestamp": ago(0), "type": "event_msg", "payload": ["type": "token_count", "info": [
+            "last_token_usage": ["input_tokens": 100_000, "cache_write_input_tokens": 40_000, "output_tokens": 0],
+            "total_token_usage": ["total_tokens": 1]]]])]).result.totalUSD
+    }
+    check("Codex cache writes cost 1.25x input where the price list has a write price",
+          close(writes("w56", "gpt-5.6-terra"), 0.22) && close(writes("w6", "gpt-6-sol"), 0.22) && close(writes("w55", "gpt-5.5"), 0.50))
+
+    // Cache safety, undated records and tie-breaks.
+    let tenDaysAgo = Date().addingTimeInterval(-10 * 86400)
+    func setAttributes(_ path: String, _ attributes: [FileAttributeKey: Any]) {
+        try! FileManager.default.setAttributes(attributes, ofItemAtPath: tmp.appendingPathComponent(path).path)
+    }
+    write("undated/p/a.jsonl", request("und", million, ts: "not a date"))
+    setAttributes("undated/p/a.jsonl", [.modificationDate: tenDaysAgo])
+    let undated = claude("undated", [:])
+    let undatedAll = CostScanner.insights(range: .all, cacheURL: undated.cache)
+    check("a record without a readable timestamp is dated by its file",
+          close(CostScanner.insights(range: .last7, cacheURL: undated.cache)?.rangeTotal, 0)
+          && close(CostScanner.insights(range: .last30, cacheURL: undated.cache)?.rangeTotal, 25)
+          && close(undatedAll?.dailyLast30.reduce(0) { $0 + $1.costUSD }, 25))
+    func line(_ input: Int) -> Data {
+        json(["timestamp": ago(0), "requestId": "r", "message": ["id": "m", "model": "claude-opus-4-8", "usage": usage(input, million)]])
+    }
+    check("with equal output the later line wins",
+          close(claude("tie", ["p/a.jsonl": line(million) + line(2 * million)]).result.totalUSD, 35))
+
+    let locked = claude("locked", ["p/a.jsonl": request("l1", million)])
+    setAttributes("locked/p/a.jsonl", [.posixPermissions: 0o644])
+    write("locked/p/a.jsonl", request("l1", million) + request("l2", million))
+    write("locked/p/b.jsonl", request("l3", million))
+    setAttributes("locked/p/a.jsonl", [.posixPermissions: 0])
+    setAttributes("locked/p/b.jsonl", [.posixPermissions: 0])
+    func rescanLocked() -> Double { CostScanner.scan(root: tmp.appendingPathComponent("locked"), cacheURL: locked.cache).totalUSD }
+    let whileLocked = rescanLocked()
+    setAttributes("locked/p/a.jsonl", [.posixPermissions: 0o644])
+    setAttributes("locked/p/b.jsonl", [.posixPermissions: 0o644])
+    check("an unreadable Claude file keeps its last figures and is retried", close(whileLocked, 25) && close(rescanLocked(), 75))
+    write("lockedcx/a.jsonl", context("gpt-5.5") + turn)
+    setAttributes("lockedcx/a.jsonl", [.posixPermissions: 0])
+    let lockedCx = codex("lockedcx", [:])
+    setAttributes("lockedcx/a.jsonl", [.posixPermissions: 0o644])
+    check("an unreadable Codex file is not cached as empty",
+          close(lockedCx.result.totalUSD, 0)
+          && close(CodexCostScanner.scan(root: tmp.appendingPathComponent("lockedcx"), cacheURL: lockedCx.cache).totalUSD, 1.55))
+
+    // Same relative path, size and mtime under another root must not reuse the cache.
+    let ctxA = claude("ctxA", ["p/a.jsonl": request("c", 100_000, ts: "2026-09-01T12:00:00Z")])
+    write("ctxB/p/a.jsonl", request("c", 200_000, ts: "2026-09-01T12:00:00Z"))
+    setAttributes("ctxA/p/a.jsonl", [.modificationDate: tenDaysAgo])
+    setAttributes("ctxB/p/a.jsonl", [.modificationDate: tenDaysAgo])
+    _ = CostScanner.scan(root: tmp.appendingPathComponent("ctxA"), cacheURL: ctxA.cache)
+    check("a cache made for another log folder is not reused",
+          close(CostScanner.scan(root: tmp.appendingPathComponent("ctxB"), cacheURL: ctxA.cache).totalUSD, 5))
+    let previousZone = ProcessInfo.processInfo.environment["TZ"]
+    func inZone(_ zone: String) -> String? {
+        setenv("TZ", zone, 1)
+        _ = CostScanner.scan(root: tmp.appendingPathComponent("ctxB"), cacheURL: ctxA.cache)
+        return CostScanner.insights(range: .all, cacheURL: ctxA.cache)?.firstDay
+    }
+    check("a time zone change re-dates the logs", inZone("Etc/GMT+12") == "2026-09-01" && inZone("Etc/GMT-14") == "2026-09-02")
+    if let previousZone { setenv("TZ", previousZone, 1) } else { unsetenv("TZ") }
+    NSTimeZone.resetSystemTimeZone()
+
+    let nowhere = tmp.appendingPathComponent("no-such-folder/cache.json")
+    _ = CostScanner.scan(root: tmp.appendingPathComponent("ctxB"), cacheURL: nowhere)
+    _ = CodexCostScanner.scan(root: tmp.appendingPathComponent("lockedcx"), cacheURL: nowhere.appendingPathExtension("codex"))
+    check("insights show the last scan even when the cache can't be written",
+          close(CostScanner.insights(range: .all, cacheURL: nowhere)?.rangeTotal, 5)
+          && close(CodexCostScanner.insights(range: .all, cacheURL: nowhere.appendingPathExtension("codex"))?.rangeTotalUSD, 1.55))
+
+    let folders = claude("folders", [
+        "-tmp-api/a.jsonl": request("f1", million), "-tmp-api-server/a.jsonl": request("f2", million),
+        "-tmp/a.jsonl": request("f3", million), "-tmp-api--claude-worktrees-fix-x/a.jsonl": request("f4", million),
+    ])
+    let folderRows = CostScanner.insights(cacheURL: folders.cache)?.topProjects ?? []
+    check("each folder is its own row; only worktrees roll up",
+          Dictionary(uniqueKeysWithValues: folderRows.map { ($0.name, $0.costUSD) }) == ["tmp": 25, "tmp-api": 50, "tmp-api-server": 25])
+
+    let idleWeek = claude("idle", ["p/a.jsonl": request("i1", million, ts: ago(10))])
+    let idleCx = codex("idlecx", ["a.jsonl": context("gpt-5.5") + event(1000, 0, 0, total: 1, daysAgo: 10)])
+    let idleBars = CostScanner.insights(cacheURL: idleWeek.cache)!.dailyLast30
+    let idleCxBars = CodexCostScanner.insights(cacheURL: idleCx.cache)!.dailyLast30
+    check("All chart has a bar for every idle day up to today",
+          idleBars.count == 11 && idleBars.last?.costUSD == 0 && idleCxBars.count == 11 && idleCxBars.last?.tokens == 0)
+    let idleLong = claude("idlelong", ["p/a.jsonl": request("i2", million, ts: ago(100))])
+    let idleLongCx = codex("idlelongcx", ["a.jsonl": context("gpt-5.5") + event(1000, 0, 0, total: 1, daysAgo: 100)])
+    check("All chart has a bar for every idle week",
+          (15...16).contains(CostScanner.insights(cacheURL: idleLong.cache)!.dailyLast30.count)
+          && (15...16).contains(CodexCostScanner.insights(cacheURL: idleLongCx.cache)!.dailyLast30.count))
+
+    // Forked chats: the child replays the parent's events under new timestamps.
+    func meta(_ id: String, forkedFrom: String? = nil, parentThread: String? = nil) -> Data {
+        var payload: [String: Any] = ["id": id]
+        payload["forked_from_id"] = forkedFrom
+        payload["parent_thread_id"] = parentThread
+        return json(["type": "session_meta", "payload": payload])
+    }
+    func turns(_ n: Int, at day: Int) -> Data { event(1000, 0, 0, total: n * 1000, daysAgo: day) }
+    let luna = context("gpt-5.5")
+    let parentLog = meta("P") + luna + turns(1, at: 10) + turns(2, at: 10)
+    let childLog = meta("C", forkedFrom: "P") + meta("P") + luna + turns(1, at: 3) + turns(2, at: 3) + turns(3, at: 3)
+    func tokens(_ name: String, _ files: [String: Data]) -> Int64 { codex(name, files).result.totalTokens }
+    let forked = codex("fork", ["p.jsonl": parentLog, "c.jsonl": childLog])
+    check("a forked chat counts the shared turns once, on the day they first happened",
+          forked.result.totalTokens == 3000
+          && CodexCostScanner.insights(range: .last7, cacheURL: forked.cache)?.byModel.first?.tokens == 1000)
+    let sibling = meta("D", forkedFrom: "P") + meta("P") + luna + turns(1, at: 2) + turns(2, at: 2) + event(500, 0, 0, total: 2500, daysAgo: 2)
+    check("a fork whose parent was deleted still counts",
+          tokens("orphan", ["c.jsonl": childLog]) == 3000 && tokens("orphans", ["c.jsonl": childLog, "d.jsonl": sibling]) == 3500)
+    let grandchild = meta("G", forkedFrom: "C") + meta("C", forkedFrom: "P") + meta("P") + luna
+        + turns(1, at: 1) + turns(2, at: 1) + turns(3, at: 1) + turns(4, at: 1)
+    check("a fork of a fork counts each turn once",
+          tokens("forks", ["p.jsonl": parentLog, "c.jsonl": childLog, "g.jsonl": grandchild]) == 4000
+          && tokens("skip", ["p.jsonl": parentLog, "g.jsonl": grandchild]) == 4000)
+    check("identical but unrelated sessions, and subagents, are never merged",
+          tokens("same", ["a.jsonl": meta("A") + luna + turns(1, at: 0), "b.jsonl": meta("B") + luna + turns(1, at: 0),
+                          "s.jsonl": meta("S", parentThread: "A") + luna + turns(1, at: 0)]) == 3000)
+    write("home/archived_sessions/rollout-p.jsonl", parentLog)
+    write("home/archived_sessions/rollout-q.jsonl", meta("Q") + luna + turns(7, at: 0))
+    check("archived sessions count, and a chat in both places counts once", tokens("home/sessions", ["p.jsonl": parentLog]) == 3000)
+
+    // Web search fees.
+    func searched(_ toolUse: String, _ count: Int) -> Data {
+        json(["timestamp": ago(0), "type": "user", "message": ["content": [["type": "tool_result", "tool_use_id": toolUse]]],
+              "toolUseResult": ["searchCount": count]])
+    }
+    let stringResult = json(["type": "user", "toolUseResult": "searchCount"]) + json(["type": "user", "toolUseResult": [["searchCount": 9]]])
+    var searchFiles = ["p/a.jsonl": searched("t1", 3) + searched("t2", 1) + searched("t1", 3) + stringResult,
+                       "q/b.jsonl": searched("t1", 3)]
+    for (n, m) in ["opus-5", "opus-4-8", "opus-4-7", "sonnet-5", "haiku-4-5"].enumerated() {
+        searchFiles["r/\(n).jsonl"] = request("ws\(n)", million, model: "claude-" + m)
+    }
+    let ws = claude("search", searchFiles)
+    let wsInsights = CostScanner.insights(range: .last7, cacheURL: ws.cache)!
+    check("Claude web searches cost $10 per 1,000, once per tool call, in their own row",
+          close(ws.result.totalUSD, 90.04)
+          && close(wsInsights.byModel.first { $0.model == "web search" }?.costUSD, 0.04)
+          && close(wsInsights.byModel.reduce(0) { $0 + $1.costUSD }, 90.04)
+          && close(wsInsights.topProjects.reduce(0) { $0 + $1.costUSD }, 90.04)
+          && close(wsInsights.dailyLast30.last?.costUSD, 90.04))
+    func webSearch(_ call: String, _ action: String) -> Data {
+        json(["timestamp": ago(0), "type": "event_msg", "payload": ["type": "web_search_end", "call_id": call, "action": ["type": action]]])
+    }
+    let searching = meta("W") + webSearch("c1", "search") + webSearch("c1", "search") + webSearch("c2", "open_page")
+        + webSearch("c3", "find_in_page") + webSearch("c4", "search")
+    let cws = codex("cxsearch", ["a.jsonl": searching,
+                                 "b.jsonl": meta("X", forkedFrom: "W") + searching + webSearch("c5", "search")])
+    let cwsInsights = CodexCostScanner.insights(range: .last7, cacheURL: cws.cache)
+    check("Codex bills only searches, once per call",
+          close(cws.result.totalUSD, 0.03) && cwsInsights?.byModel.map(\.model) == ["web search"]
+          && close(cwsInsights?.byModel.first?.usd, 0.03))
+
     try? FileManager.default.removeItem(at: tmp)
     exit(failures == 0 ? 0 : 1)
 }

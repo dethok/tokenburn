@@ -53,9 +53,15 @@ enum LogReader {
 
     /// JSON objects for the lines containing any needle. Splits on raw bytes, so one bad line
     /// (invalid UTF-8, truncated write) only loses itself.
-    static func forEachLine(of url: URL, containing needles: [String], _ body: ([String: Any]) -> Void) {
-        guard let data = try? Data(contentsOf: url, options: .mappedIfSafe) else { return }
-        let needles = needles.map { Array($0.utf8) }
+    /// false when the file can't be read.
+    static func forEachLine(of url: URL, containing needles: [String], _ body: ([String: Any]) -> Void) -> Bool {
+        guard let data = try? Data(contentsOf: url, options: .mappedIfSafe) else { return false }
+        // Each needle with the offset of its least common byte: jumping between those with memchr
+        // is far quicker than memmem over gigabytes of log.
+        let needles = needles.map { needle in
+            let bytes = Array(needle.utf8)
+            return (bytes: bytes, anchor: "xkwCbg_".utf8.lazy.compactMap { bytes.firstIndex(of: $0) }.first ?? 0)
+        }
         data.withUnsafeBytes { (raw: UnsafeRawBufferPointer) in
             guard let base = raw.baseAddress else { return }
             var start = 0
@@ -64,13 +70,14 @@ enum LogReader {
                 let rest = raw.count - start
                 let length = memchr(line, 0x0A, rest).map { UnsafeRawPointer($0) - line } ?? rest
                 start += length + 1
-                guard needles.contains(where: { memmem(line, length, $0, $0.count) != nil }) else { continue }
+                guard needles.contains(where: { contains(line, length, $0.bytes, anchor: $0.anchor) }) else { continue }
                 autoreleasepool {
                     let bytes = Data(bytesNoCopy: UnsafeMutableRawPointer(mutating: line), count: length, deallocator: .none)
                     if let obj = try? JSONSerialization.jsonObject(with: bytes) as? [String: Any] { body(obj) }
                 }
             }
         }
+        return true
     }
 
     private static let isoWithFraction: ISO8601DateFormatter = {
@@ -80,11 +87,29 @@ enum LogReader {
     }()
     private static let iso = ISO8601DateFormatter()
 
-    /// Local-time "yyyy-MM-dd" for a log timestamp; "" when missing or unreadable.
-    static func day(of timestamp: Any?) -> String {
-        guard let s = timestamp as? String, let date = isoWithFraction.date(from: s) ?? iso.date(from: s) else { return "" }
-        return CostScanner.dayFormatter.string(from: date)
+    private static func contains(_ line: UnsafeRawPointer, _ length: Int, _ needle: [UInt8], anchor: Int) -> Bool {
+        var at = anchor
+        let end = length - needle.count + anchor   // last place the anchor byte can be
+        while at <= end, let hit = memchr(line + at, Int32(needle[anchor]), end - at + 1) {
+            let start = UnsafeRawPointer(hit) - anchor
+            if memcmp(start, needle, needle.count) == 0 { return true }
+            at = start - line + anchor + 1
+        }
+        return false
     }
+
+    /// FNV-1a: stable across launches, unlike Swift's Hasher.
+    static func stableHash(_ s: String) -> UInt64 {
+        s.utf8.reduce(0xcbf29ce484222325) { ($0 ^ UInt64($1)) &* 0x100000001b3 }
+    }
+
+    /// nil when missing or unreadable.
+    static func date(of timestamp: Any?) -> Date? {
+        (timestamp as? String).flatMap { isoWithFraction.date(from: $0) ?? iso.date(from: $0) }
+    }
+
+    /// Midnight UTC of "yyyy-MM-dd": the day a new price starts.
+    static func utc(_ day: String) -> Date { iso.date(from: day + "T00:00:00Z")! }
 
     static func lastNDayKeys(_ n: Int, today: Date = Date()) -> [String] {
         (0..<n).reversed().compactMap { offset in
@@ -101,22 +126,51 @@ enum LogReader {
         }
     }
 
-    static func loadCache<T: Codable>(_ url: URL, version: Int) -> [String: T]? {
-        guard let data = try? Data(contentsOf: url),
-              let payload = try? JSONDecoder().decode(CachePayload<T>.self, from: data),
-              payload.version == version else { return nil }
+    /// The last scan's entries, so a cache that couldn't be written doesn't leave stale figures on screen.
+    private static var memory: [String: Any] = [:]
+    private static let memoryLock = NSLock()
+
+    /// What a cache was built from. Any difference means a full rescan.
+    private struct Context: Codable, Equatable {
+        var version: Int
+        var root: String
+        var timeZone = TimeZone.current.identifier
+        var app = ["CFBundleShortVersionString", "CFBundleVersion"]
+            .map { Bundle.main.infoDictionary?[$0] as? String ?? "" }.joined(separator: " ")
+    }
+
+    /// `root` nil: whichever folder the cache was built from.
+    static func loadCache<T: Codable>(_ url: URL, version: Int, root: URL? = nil) -> [String: T]? {
+        let kept = memoryLock.withLock { memory[url.path] as? CachePayload<T> }
+        guard let payload = kept ?? (try? Data(contentsOf: url))
+                .flatMap({ try? JSONDecoder().decode(CachePayload<T>.self, from: $0) }),
+              payload.context == Context(version: version, root: root?.path ?? payload.context.root) else { return nil }
         return payload.files
     }
 
-    static func saveCache<T: Codable>(_ files: [String: T], to url: URL, version: Int) {
-        guard let data = try? JSONEncoder().encode(CachePayload(version: version, files: files)) else { return }
+    static func saveCache<T: Codable>(_ files: [String: T], to url: URL, version: Int, root: URL) {
+        let payload = CachePayload(context: Context(version: version, root: root.path), files: files)
+        memoryLock.withLock { memory[url.path] = payload }
+        guard let data = try? JSONEncoder().encode(payload) else { return }
         try? data.write(to: url, options: .atomic)
     }
 
     private struct CachePayload<T: Codable>: Codable {
-        var version: Int
+        var context: Context
         var files: [String: T]
     }
+}
+
+/// By-model row for search fees, which belong to no model.
+let webSearchRow = "web search"
+let webSearchUSD = 10.0 / 1000   // both vendors list $10 per 1,000 searches
+
+/// Prices of one model, oldest first; each applies from its UTC day until the next one starts.
+struct PriceHistory<P> {
+    private var steps: [(from: Date, price: P)]
+    init(_ first: P) { steps = [(.distantPast, first)] }
+    mutating func change(_ day: String, _ price: P) { steps.append((LogReader.utc(day), price)) }
+    func on(_ date: Date) -> P { steps.last { $0.from <= date }!.price }
 }
 
 enum CostScanner {
@@ -128,13 +182,13 @@ enum CostScanner {
     }
 
     // USD per million tokens, from https://platform.claude.com/docs/en/about-claude/pricing
-    // (checked 2026-12-27). Cache writes are 1.25x (5m) and 2x (1h) the input price.
+    // (checked 2026-12-28; past changes from the platform release notes). Cache writes are 1.25x (5m) and 2x (1h) the input price.
     private struct Price { let input: Double; let output: Double; let cacheRead: Double }
 
-    private static let priceTable: [String: Price] = {
-        var t: [String: Price] = [:]
+    private static let priceTable: [String: PriceHistory<Price>] = {
+        var t: [String: PriceHistory<Price>] = [:]
         func add(_ models: [String], _ input: Double, _ output: Double, _ cacheRead: Double) {
-            for m in models { t[m] = Price(input: input, output: output, cacheRead: cacheRead) }
+            for m in models { t[m] = PriceHistory(Price(input: input, output: output, cacheRead: cacheRead)) }
         }
         add(["fable-5-2", "mythos-5-2"], 8, 40, 0.20)
         add(["fable-5-1", "mythos-5-1"], 10, 50, 0.25)
@@ -142,7 +196,9 @@ enum CostScanner {
         add(["opus-5-6", "opus-5-5"], 4, 20, 0.20)
         add(["opus-5", "opus-4-8", "opus-4-7", "opus-4-6", "opus-4-5"], 5, 25, 0.50)
         add(["opus-4-1", "opus-4"], 15, 75, 1.50)
-        add(["sonnet-5-6", "sonnet-5-5"], 2, 10, 0.10)
+        add(["sonnet-5-6"], 2, 10, 0.10)
+        add(["sonnet-5-5"], 2, 10, 0.20)
+        t["sonnet-5-5"]!.change("2026-10-07", Price(input: 2, output: 10, cacheRead: 0.10))
         add(["sonnet-5"], 2, 10, 0.20)
         add(["sonnet-4-6", "sonnet-4-5", "sonnet-4"], 3, 15, 0.30)
         add(["haiku-5-5"], 0.10, 0.50, 0.01)   // prompts up to 100k; see haikuLong
@@ -150,7 +206,7 @@ enum CostScanner {
         return t
     }()
     private static let haikuLong = Price(input: 0.50, output: 2.50, cacheRead: 0.05)
-    private static let fastModels: Set<String> = ["fable-5-2", "mythos-5-2", "opus-5-6", "opus-5-5", "opus-5"] // 2x
+    private static let fastModels: Set<String> = ["fable-5-2", "mythos-5-2", "opus-5-6", "opus-5-5", "opus-5", "opus-4-8"] // 2x
     private static let noGeoPremium: Set<String> = ["opus-4-5", "opus-4-1", "opus-4", "sonnet-4-5", "sonnet-4", "haiku-4-5"] // pre-4.6
 
     /// "us.anthropic.claude-opus-4-1-20250805-v1:0" -> "opus-4-1".
@@ -167,10 +223,10 @@ enum CostScanner {
         (dict[key] as? NSNumber)?.doubleValue ?? 0
     }
 
-    /// nil when the model has no known price — never guess one.
-    static func cost(usage: [String: Any], model raw: String) -> Double? {
+    /// Priced as of `date`, the time of use. nil when the model has no known price — never guess one.
+    static func cost(usage: [String: Any], model raw: String, at date: Date = Date()) -> Double? {
         let model = normalizedModel(raw)
-        guard var p = priceTable[model] else { return nil }
+        guard var p = priceTable[model]?.on(date) else { return nil }
         let input = tokens(usage, "input_tokens")
         let output = tokens(usage, "output_tokens")
         let cacheRead = tokens(usage, "cache_read_input_tokens")
@@ -187,14 +243,14 @@ enum CostScanner {
         if usage["speed"] as? String == "fast", fastModels.contains(model) { usd *= 2 }
         if usage["inference_geo"] as? String == "us", !noGeoPremium.contains(model) { usd *= 1.1 }
         let searches = (usage["server_tool_use"] as? [String: Any]).map { tokens($0, "web_search_requests") } ?? 0
-        return usd + searches * 10 / 1000
+        return usd + searches * webSearchUSD
     }
 
     static let dayFormatter: DateFormatter = {
         let f = DateFormatter()
         f.locale = Locale(identifier: "en_US_POSIX")
         f.dateFormat = "yyyy-MM-dd"
-        f.timeZone = .current
+        f.timeZone = .autoupdatingCurrent
         return f
     }()
 
@@ -210,30 +266,37 @@ enum CostScanner {
         let tokens: Int64
     }
 
-    /// FNV-1a: stable across launches, unlike Swift's Hasher.
-    private static func stableHash(_ s: String) -> UInt64 {
-        s.utf8.reduce(0xcbf29ce484222325) { ($0 ^ UInt64($1)) &* 0x100000001b3 }
-    }
-
     /// A request is logged once per content block; keep the line with the most output.
-    private static func parseFile(_ file: LogReader.File) -> CacheEntry {
+    private static func parseFile(_ file: LogReader.File) -> CacheEntry? {
         var records: [UInt64: Record] = [:]
         var lines = 0
-        LogReader.forEachLine(of: file.url, containing: ["\"usage\""]) { obj in
+        let readable = LogReader.forEachLine(of: file.url, containing: ["\"usage\"", "\"searchCount\""]) { obj in
+            // Claude Code runs WebSearch in a request it never logs; only the tool result counts them.
+            if let result = obj["toolUseResult"] as? [String: Any], let searches = result["searchCount"] as? Int, searches > 0 {
+                let content = (obj["message"] as? [String: Any])?["content"] as? [[String: Any]]
+                guard let id = content?.lazy.compactMap({ $0["tool_use_id"] as? String }).first else { return }
+                let key = LogReader.stableHash("search:" + id)
+                let date = LogReader.date(of: obj["timestamp"]) ?? Date(timeIntervalSince1970: file.mtime)
+                records[key] = Record(key: key, day: dayFormatter.string(from: date), model: webSearchRow,
+                                      output: 0, usd: Double(searches) * webSearchUSD, tokens: 0)
+                return
+            }
             guard let message = obj["message"] as? [String: Any],
                   let model = message["model"] as? String, model != "<synthetic>",
                   let usage = message["usage"] as? [String: Any] else { return }
             lines += 1
             let id = message["id"] as? String ?? ""
             let request = obj["requestId"] as? String ?? ""
-            let key = stableHash(id.isEmpty && request.isEmpty ? "\(file.path)#\(lines)" : "\(id):\(request)")
+            let key = LogReader.stableHash(id.isEmpty && request.isEmpty ? "\(file.path)#\(lines)" : "\(id):\(request)")
             let output = tokens(usage, "output_tokens")
-            if let seen = records[key], seen.output >= output { return }
+            if let seen = records[key], seen.output > output { return }
             let total = tokens(usage, "input_tokens") + output
                 + tokens(usage, "cache_read_input_tokens") + tokens(usage, "cache_creation_input_tokens")
-            records[key] = Record(key: key, day: LogReader.day(of: obj["timestamp"]), model: normalizedModel(model),
-                                  output: output, usd: cost(usage: usage, model: model), tokens: Int64(total))
+            let date = LogReader.date(of: obj["timestamp"]) ?? Date(timeIntervalSince1970: file.mtime)
+            records[key] = Record(key: key, day: dayFormatter.string(from: date), model: normalizedModel(model),
+                                  output: output, usd: cost(usage: usage, model: model, at: date), tokens: Int64(total))
         }
+        guard readable else { return nil }
         return CacheEntry(size: file.size, mtime: file.mtime, lines: lines, records: Array(records.values))
     }
 
@@ -248,7 +311,7 @@ enum CostScanner {
 
     // Bump on any change to CacheEntry's shape or to what's accumulated per file (including
     // prices) — a mismatch discards the cache and triggers a full rescan.
-    private static let cacheVersion = 4
+    private static let cacheVersion = 5
 
     static var defaultCacheURL: URL { AppPaths.support.appendingPathComponent("cost-cache.json") }
 
@@ -265,7 +328,7 @@ enum CostScanner {
 
     /// Sum of whatever's already cached, with no rescan — used by `--print`.
     static func cachedTotal() -> Double? {
-        guard let cache: [String: CacheEntry] = LogReader.loadCache(defaultCacheURL, version: cacheVersion),
+        guard let cache: [String: CacheEntry] = LogReader.loadCache(defaultCacheURL, version: cacheVersion, root: AppPaths.claudeLogs),
               !cache.isEmpty else { return nil }
         return uniqueRequests(cache).reduce(0) { $0 + ($1.record.usd ?? 0) }
     }
@@ -274,7 +337,8 @@ enum CostScanner {
     /// changed/new files are fully reparsed. `forceFull` skips the cache-hit shortcut.
     @discardableResult
     static func scan(forceFull: Bool = false, root: URL = AppPaths.claudeLogs, cacheURL: URL = defaultCacheURL) -> Result {
-        let cache: [String: CacheEntry] = LogReader.loadCache(cacheURL, version: cacheVersion) ?? [:]
+        NSTimeZone.resetSystemTimeZone()   // follow a time zone change while the app runs
+        let cache: [String: CacheEntry] = LogReader.loadCache(cacheURL, version: cacheVersion, root: root) ?? [:]
         var newCache: [String: CacheEntry] = [:]
         var result = Result()
         let files = LogReader.files(under: root)
@@ -286,16 +350,35 @@ enum CostScanner {
                 continue
             }
             // ponytail: full-file reparse on any change, tail-delta parsing if rescans get slow
-            let parsed = parseFile(file)
+            // Unreadable: keep what was there (its old size/mtime make the next scan retry).
+            guard let parsed = parseFile(file) else { newCache[file.path] = cache[file.path]; continue }
             result.lineCount += parsed.lines
             newCache[file.path] = parsed
         }
 
-        LogReader.saveCache(newCache, to: cacheURL, version: cacheVersion)
+        LogReader.saveCache(newCache, to: cacheURL, version: cacheVersion, root: root)
         for (_, r) in uniqueRequests(newCache) {
             if let usd = r.usd { result.totalUSD += usd } else { result.unpriced[r.model, default: 0] += r.tokens }
         }
         return result
+    }
+
+    /// "All" chart buckets for each day from the first logged one to today, idle days included:
+    /// daily up to a 60-day span, weekly past it. `keys` is in order.
+    static func chartBuckets(_ days: some Collection<String>) -> (keys: [String], bucket: [String: String]) {
+        let calendar = Calendar.current
+        guard let first = days.min().flatMap(dayFormatter.date(from:)),
+              let last = days.max().flatMap(dayFormatter.date(from:)) else { return ([], [:]) }
+        let end = max(last, Date())
+        let span = calendar.dateComponents([.day], from: calendar.startOfDay(for: first), to: calendar.startOfDay(for: end)).day ?? 0
+        var keys: [String] = []
+        var bucket: [String: String] = [:]
+        for day in LogReader.lastNDayKeys(span + 1, today: end) {
+            let key = span > 60 ? weekKey(for: day, calendar: calendar) : day
+            bucket[day] = key
+            if keys.last != key { keys.append(key) }
+        }
+        return (keys, bucket)
     }
 
     // MARK: - Insights (aggregated from the cache, no reparse)
@@ -306,54 +389,22 @@ enum CostScanner {
 
     struct Insights {
         let dailyLast30: [DayCost]     // chart buckets — daily for 7D/30D; daily or weekly for All
-        let byModel: [ModelCost]       // top 4 + "other"; sums to rangeTotal
-        let topProjects: [ProjectCost] // family-grouped, "By folder"; top 5 + "other"
+        let byModel: [ModelCost]       // top 4 + "web search" + "other"; sums to rangeTotal
+        let topProjects: [ProjectCost] // "By folder"; top 5 + "other"
         let rangeTotal: Double         // total for the SELECTED range (headline number)
         let unpriced: [String: Int64]  // model -> tokens with no price, in the range
         let firstDay: String?          // earliest day on disk, any range
         let hasData: Bool
     }
 
-    // ponytail: was truncating to the last 2 dash-segments, which mangled deeper project paths
-    // (e.g. "acme-api-phase1" -> "api-phase1") and silently broke hyphen-prefix family
-    // clustering below. Root-cause fix: keep the FULL remainder after the home-dir prefix, so a
-    // path like "acme-api-staging" still literally starts with "acme-api-" and clusters
-    // correctly; deep subpaths (e.g. "notes-01-Projects-...") likewise still start with
-    // "notes-" and cluster under the shorter root name.
+    /// The full folder path after the home prefix. A Claude Code worktree counts as its repository.
     private static func projectShortName(from dirName: String) -> String {
         var name = dirName
+        if let r = name.range(of: "--claude-worktrees-") { name = String(name[..<r.lowerBound]) }
         if name.hasPrefix("-") { name.removeFirst() }
         let homePrefix = "Users-" + NSUserName() + "-"
         if name.hasPrefix(homePrefix) { name = String(name.dropFirst(homePrefix.count)) }
         return name.isEmpty ? dirName : name
-    }
-
-    // Explicit alias table for known project clusters whose decoded short names don't share a
-    // literal hyphen-prefix relationship — extend here as new naming schemes turn up.
-    private static let projectAliases: [String: String] = [:]
-
-    private static func aliasedFamily(for shortName: String) -> String {
-        for (prefix, family) in projectAliases where shortName == prefix || shortName.hasPrefix(prefix + "-") {
-            return family
-        }
-        return shortName
-    }
-
-    /// Groups decoded project short-names into families: alias table first, then two names
-    /// cluster when one is a hyphen-prefix of the other (grouped under the shortest of those).
-    static func familyGroupedTotals(_ projectTotals: [String: Double]) -> [String: Double] {
-        var aliased: [String: Double] = [:]
-        for (name, cost) in projectTotals { aliased[aliasedFamily(for: name), default: 0] += cost }
-
-        let names = Array(aliased.keys)
-        var familyOf: [String: String] = [:]
-        for name in names {
-            let shorterRoots = names.filter { $0 != name && name.hasPrefix($0 + "-") }
-            familyOf[name] = shorterRoots.min(by: { $0.count < $1.count }) ?? name
-        }
-        var grouped: [String: Double] = [:]
-        for (name, cost) in aliased { grouped[familyOf[name] ?? name, default: 0] += cost }
-        return grouped
     }
 
     static func weekKey(for day: String, calendar: Calendar) -> String {
@@ -375,7 +426,7 @@ enum CostScanner {
         var rangeTotal = 0.0
 
         for (path, r) in requests {
-            if !r.day.isEmpty { dayTotals[r.day, default: 0] += r.usd ?? 0 }
+            dayTotals[r.day, default: 0] += r.usd ?? 0
             guard scope?.contains(r.day) ?? true else { continue }
             guard let usd = r.usd else { unpriced[r.model, default: 0] += r.tokens; continue }
             rangeTotal += usd
@@ -385,30 +436,23 @@ enum CostScanner {
             }
         }
 
-        // Chart buckets: exact daily for 7D/30D; daily for All if the span is <=60 days, else
-        // condensed into weekly buckets.
-        let calendar = Calendar.current
-        let sortedDays = dayTotals.keys.sorted()
+        // Chart buckets: exact daily for 7D/30D; see chartBuckets for All.
         let daily = { (days: [String]) in days.map { DayCost(day: $0, costUSD: dayTotals[$0] ?? 0) } }
         let chartDays: [DayCost]
         switch range {
         case .last7: chartDays = daily(LogReader.lastNDayKeys(7))
         case .last30: chartDays = daily(LogReader.lastNDayKeys(30))
         case .all:
-            let spanDays = sortedDays.first.flatMap(dayFormatter.date(from:))
-                .flatMap { calendar.dateComponents([.day], from: $0, to: Date()).day } ?? 0
-            if spanDays > 60 {
-                var weekly: [String: Double] = [:]
-                for day in sortedDays { weekly[weekKey(for: day, calendar: calendar), default: 0] += dayTotals[day] ?? 0 }
-                chartDays = weekly.keys.sorted().map { DayCost(day: $0, costUSD: weekly[$0] ?? 0) }
-            } else {
-                chartDays = daily(sortedDays)
-            }
+            let (keys, bucket) = chartBuckets(dayTotals.keys)
+            var totals: [String: Double] = [:]
+            for (day, usd) in dayTotals { totals[bucket[day] ?? day, default: 0] += usd }
+            chartDays = keys.map { DayCost(day: $0, costUSD: totals[$0] ?? 0) }
         }
 
-        var byModel = modelTotals.map { ModelCost(model: $0.key, costUSD: $0.value) }
+        var byModel = modelTotals.filter { $0.key != webSearchRow }.map { ModelCost(model: $0.key, costUSD: $0.value) }
             .sorted { $0.costUSD > $1.costUSD }.prefix(4).map { $0 }
-        var topProjects = familyGroupedTotals(projectTotals).map { ProjectCost(name: $0.key, costUSD: $0.value) }
+        if let usd = modelTotals[webSearchRow] { byModel.append(ModelCost(model: webSearchRow, costUSD: usd)) }
+        var topProjects = projectTotals.map { ProjectCost(name: $0.key, costUSD: $0.value) }
             .sorted { $0.costUSD > $1.costUSD }.prefix(5).map { $0 }
         let otherModels = rangeTotal - byModel.reduce(0) { $0 + $1.costUSD }
         if otherModels > 0.005 { byModel.append(ModelCost(model: "other", costUSD: otherModels)) }
@@ -421,7 +465,7 @@ enum CostScanner {
             topProjects: topProjects,
             rangeTotal: rangeTotal,
             unpriced: unpriced,
-            firstDay: sortedDays.first,
+            firstDay: dayTotals.keys.min(),
             hasData: !requests.isEmpty
         )
     }
