@@ -420,9 +420,10 @@ function buildMedium(status) {
   const c = status.costTodayUSD || {};
   // Only a figure scanned on this phone's current day is "today" (a sleeping Mac sends old ones).
   const costDay = new Date(status.costAsOf || status.generatedAt).toDateString();
-  if (costDay === new Date().toDateString() && (c.claude != null || c.codex != null)) {
-    // Each tool rounds, then they add, as the Mac does.
-    const cost = head.addText(`today $${Math.round(c.claude ?? 0) + Math.round(c.codex ?? 0)}`);
+  // Each tool rounds, then they add, and $0 is left out, as the Mac does.
+  const today = Math.round(c.claude ?? 0) + Math.round(c.codex ?? 0);
+  if (costDay === new Date().toDateString() && today > 0) {
+    const cost = head.addText(`today $${today}`);
     cost.font = Font.mediumSystemFont(10);
     cost.textColor = GRAY;
   }

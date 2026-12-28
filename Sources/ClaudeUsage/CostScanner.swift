@@ -48,12 +48,12 @@ enum LogReader {
         var files: [File] = [], unreadable: [String] = []
         for case let path as String in enumerator where !path.hasPrefix(".") && !path.contains("/.") {
             let url = root.appendingPathComponent(path)
-            guard path.hasSuffix(".jsonl") else {
+            guard path.hasSuffix(".jsonl"),
+                  let v = try? url.resourceValues(forKeys: [.fileSizeKey, .contentModificationDateKey]),
+                  let size = v.fileSize, let mtime = v.contentModificationDate else {   // a folder has no fileSize
                 if blocked(url.path) { unreadable.append(path + "/") }
                 continue
             }
-            guard let v = try? url.resourceValues(forKeys: [.fileSizeKey, .contentModificationDateKey]),
-                  let size = v.fileSize, let mtime = v.contentModificationDate else { continue }
             files.append(File(path: path, url: url, size: Int64(size), mtime: mtime.timeIntervalSince1970))
         }
         return (files, unreadable)

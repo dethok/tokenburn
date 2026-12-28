@@ -391,8 +391,8 @@ struct CostSummary {
     var codexFirstDay: String? = nil
     /// The headline: the sum of the per-tool figures as shown, so the screen adds up.
     var total: Double { (claude ?? 0).rounded() + (codex ?? 0).rounded() }
-    var hasPrice: Bool { claude != nil || codex != nil }
-    var hasData: Bool { hasPrice || !unpriced.isEmpty }
+    var hasPrice: Bool { (claude ?? 0) + (codex ?? 0) > 0 || unpriced.isEmpty }
+    var hasData: Bool { claude != nil || codex != nil || !unpriced.isEmpty }
 
     /// Usage only on models without a known price is not "$0".
     static func priced(_ usd: Double, _ hasData: Bool, _ unpriced: [String: Int64]) -> Double? {

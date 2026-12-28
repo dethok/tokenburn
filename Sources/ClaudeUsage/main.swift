@@ -449,6 +449,11 @@ if CommandLine.arguments.contains("--selftest") {
     check("usage only on a model without a price never reads $0",
           onlyNew.hasData && !onlyNew.hasPrice && onlyNew.unpriced == ["nova-9": Int64(million)]
           && newAndCodex.claude == nil && close(newAndCodex.codex ?? 0, 1.55))
+    let lastWeek = claude("lastweek", ["p/a.jsonl": request("o", million, ts: ago(10))])
+    let newCx = codex("lastweekcx", ["a.jsonl": context("gpt-nova-9") + turn])
+    let week = CostSummary(CostScanner.insights(range: .last7, cacheURL: lastWeek.cache)!,
+                           CodexCostScanner.insights(range: .last7, cacheURL: newCx.cache)!)
+    check("older priced usage doesn't turn an unpriced week into $0", week.hasData && !week.hasPrice)
 
     let locked = claude("locked", ["p/a.jsonl": request("l1", million)])
     setAttributes("locked/p/a.jsonl", [.posixPermissions: 0o644])
@@ -467,19 +472,19 @@ if CommandLine.arguments.contains("--selftest") {
     let rootLocked = (rescanLocked(), CodexCostScanner.scan(root: tmp.appendingPathComponent("rootcx"), cacheURL: rootCx.cache).totalUSD)
     setAttributes("locked", [.posixPermissions: 0o755])
     setAttributes("rootcx", [.posixPermissions: 0o755])
-    let two = ["p/a.jsonl": request("s1", million), "q/a.jsonl": request("s2", million)]
+    let two = ["p/a.jsonl": request("s1", million), "q.jsonl/a.jsonl": request("s2", million)]
     let subLocked = claude("sublocked", two)
     let subLockedCx = codex("sublockedcx", ["1/a.jsonl": context("gpt-5.5") + turn, "2/a.jsonl": context("gpt-5.5") + turn])
     for mode in [0, 0o444] {
-        setAttributes("sublocked/q", [.posixPermissions: mode])
+        setAttributes("sublocked/q.jsonl", [.posixPermissions: mode])
         setAttributes("sublockedcx/2", [.posixPermissions: mode])
         let kept = (CostScanner.scan(root: tmp.appendingPathComponent("sublocked"), cacheURL: subLocked.cache).totalUSD,
                     CodexCostScanner.scan(root: tmp.appendingPathComponent("sublockedcx"), cacheURL: subLockedCx.cache).totalUSD)
-        setAttributes("sublocked/q", [.posixPermissions: 0o755])
+        setAttributes("sublocked/q.jsonl", [.posixPermissions: 0o755])
         setAttributes("sublockedcx/2", [.posixPermissions: 0o755])
         check("an unreadable subfolder keeps its last figures (mode \(mode))", close(kept.0, 50) && close(kept.1, 3.1))
     }
-    try! FileManager.default.removeItem(at: tmp.appendingPathComponent("sublocked/q"))
+    try! FileManager.default.removeItem(at: tmp.appendingPathComponent("sublocked/q.jsonl"))
     check("a deleted subfolder is still dropped",
           close(CostScanner.scan(root: tmp.appendingPathComponent("sublocked"), cacheURL: subLocked.cache).totalUSD, 25))
     let tied = claude("tied", Dictionary(uniqueKeysWithValues: "abcdefgh".map { ("\($0)/a.jsonl", request("t\($0)", million)) }))

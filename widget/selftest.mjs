@@ -169,6 +169,7 @@ assert.ok(await hasToday(noKey, at(10, 23, 55)) && !(await hasToday(noKey, nextD
 // Each tool rounds, then they add, as the Mac does.
 const half = await texts({ ...base, costAsOf: iso(evening), costTodayUSD: { claude: 0.6, codex: 0.6 } }, "medium", evening);
 assert.ok(half.includes("today $2"), `0.60 + 0.60 is $2, got ${half.join(" | ")}`);
+assert.ok(!(await hasToday({ ...base, costAsOf: iso(evening), costTodayUSD: { claude: 0 } }, evening)), "$0 today is left out");
 
 // Codex pace goes by the window's real length, taken from its label.
 for (const [label, ms, words] of [["Session (5h)", 5 * 3600e3, true], ["Weekly", 7 * 86400e3, true], ["30 days", 30 * 86400e3, true],
