@@ -59,8 +59,12 @@ function makeStubs(fileContent, seen) {
   return { stubs, wasSet: () => setWidgetCalled };
 }
 
-async function run(fileContent, family, seen = []) {
+async function run(fileContent, family, seen = [], clock) {
   const { stubs, wasSet } = makeStubs(fileContent, seen);
+  if (clock != null) stubs.Date = class extends Date {
+    constructor(...a) { super(...(a.length ? a : [clock])); }
+    static now() { return clock; }
+  };
   stubs.config.widgetFamily = family;
   const fn = new Function(...Object.keys(stubs), `return (async () => { ${src} })()`);
   await fn(...Object.values(stubs));
@@ -96,9 +100,9 @@ assert.ok(await run(null, "medium"), "missing file → setup widget");
 assert.ok(await run("not json{", "medium"), "corrupt file → setup widget");
 
 // No session data must never read as 0%.
-async function texts(status, family) {
+async function texts(status, family, clock) {
   const seen = [];
-  await run(JSON.stringify(status), family, seen);
+  await run(JSON.stringify(status), family, seen, clock);
   return seen;
 }
 const base = JSON.parse(fresh);
@@ -149,4 +153,39 @@ for (const [used, words] of [[30, "20% under pace"], [51, "on pace"], [70, "20% 
 }
 const all = [...(await texts(base, "medium")), ...(await texts(base, "small"))];
 assert.ok(!all.some((s) => /over pace|well within/.test(s)), "old pace words gone");
-console.log("selftest: 23/23 OK");
+// "today $X" only for a figure scanned on the phone's current day.
+const at = (day, h, m) => new Date(2026, 5, day, h, m).getTime();
+const iso = (t) => new Date(t).toISOString();
+const evening = at(10, 23, 50), nextDay = at(11, 0, 10);
+const hasToday = async (s, clock) => (await texts(s, "medium", clock)).some((x) => x.startsWith("today $"));
+const scanned = { ...base, generatedAt: iso(evening), costAsOf: iso(evening) };
+assert.ok(await hasToday(scanned, at(10, 23, 55)), "same day: today shown");
+assert.ok(!(await hasToday(scanned, nextDay)), "past midnight: yesterday's cost hidden");
+assert.ok(!(await hasToday({ ...scanned, generatedAt: iso(nextDay) }, nextDay)), "fresh limits don't freshen yesterday's cost");
+assert.ok(await hasToday({ ...scanned, generatedAt: iso(evening), costAsOf: iso(nextDay) }, nextDay), "costAsOf wins over generatedAt");
+const noKey = { ...base, generatedAt: iso(evening) };
+assert.ok(await hasToday(noKey, at(10, 23, 55)) && !(await hasToday(noKey, nextDay)), "no costAsOf: goes by generatedAt");
+
+// Each tool rounds, then they add, as the Mac does.
+const half = await texts({ ...base, costAsOf: iso(evening), costTodayUSD: { claude: 0.6, codex: 0.6 } }, "medium", evening);
+assert.ok(half.includes("today $2"), `0.60 + 0.60 is $2, got ${half.join(" | ")}`);
+
+// Codex pace goes by the window's real length, taken from its label.
+for (const [label, ms, words] of [["Session (5h)", 5 * 3600e3, true], ["Weekly", 7 * 86400e3, true], ["30 days", 30 * 86400e3, true],
+  ["Window 60m", 3600e3, true], ["Window 0m", 3600e3, false]]) {
+  const win = { id: label, label, usedPct: 30, resetsAt: new Date(now + ms / 2).toISOString() };
+  const t = await texts({ ...base, claude: [], codex: [win] }, "medium", now);
+  assert.equal(t.filter((x) => x === "20% under pace").length, words ? 2 : 0, `${label}: ${t.join(" | ")}`); // ring + row
+  const row = await texts({ ...base, codex: [win] }, "medium", now);
+  assert.equal(row.includes("20% under pace"), words, `${label} row: ${row.join(" | ")}`);
+}
+
+// A snapshot exactly as 1.0.0 wrote it: no AsOf keys, no costAsOf.
+const v100 = {
+  generatedAt: iso(at(10, 12, 0)), claudePlan: "max 20x", codexPlan: "plus",
+  claude: [{ id: "session", label: "Session (5h)", usedPct: 9, resetsAt: iso(at(10, 15, 0)) }],
+  codex: [{ id: "Weekly", label: "Weekly", usedPct: 4 }], costTodayUSD: { claude: 3 }, samples: [],
+};
+const old = await texts(v100, "medium", at(10, 12, 5));
+assert.ok(old.includes("9") && old.includes("today $3") && !old.some((s) => /NaN|undefined/.test(s)), `v1.0.0: ${old.join(" | ")}`);
+console.log("selftest: all OK");

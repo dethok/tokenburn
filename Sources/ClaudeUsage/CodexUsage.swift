@@ -156,23 +156,21 @@ enum CodexFetcher {
         return load()
     }
 
-    /// Scans the newest ~/.codex/sessions/**/*.jsonl for the LAST line containing "rate_limits".
-    static func load() -> CodexUsage? {
-        guard let url = newestSessionFile(),
+    /// The newest ~/.codex/sessions/**/*.jsonl: the LAST line that really carries limits. Line by
+    /// line, so a bad byte or a line that only mentions "rate_limits" is skipped, not fatal.
+    static func load(under root: URL = AppPaths.codexLogs) -> CodexUsage? {
+        guard let url = newestSessionFile(under: root),
               let mtime = (try? url.resourceValues(forKeys: [.contentModificationDateKey]))?.contentModificationDate,
-              let data = try? Data(contentsOf: url),
-              let text = String(data: data, encoding: .utf8) else { return nil }
+              let data = try? Data(contentsOf: url) else { return nil }
 
-        guard let line = text.split(separator: "\n").reversed().first(where: { $0.contains("rate_limits") }),
-              let lineData = line.data(using: .utf8),
-              let parsed = try? JSONSerialization.jsonObject(with: lineData),
-              let rateLimits = findRateLimits(parsed) else { return nil }
-
-        var windows: [CodexWindow] = []
-        if let primary = rateLimits["primary"] as? [String: Any], let w = window(from: primary) { windows.append(w) }
-        if let secondary = rateLimits["secondary"] as? [String: Any], let w = window(from: secondary) { windows.append(w) }
-        guard !windows.isEmpty else { return nil }
-
-        return CodexUsage(windows: windows, planType: rateLimits["plan_type"] as? String, source: .localLog(mtime: mtime))
+        let marker = Data("rate_limits".utf8)
+        for line in data.split(separator: UInt8(ascii: "\n")).reversed() where line.range(of: marker) != nil {
+            guard let parsed = try? JSONSerialization.jsonObject(with: line),
+                  let rateLimits = findRateLimits(parsed) else { continue }
+            let windows = ["primary", "secondary"].compactMap { (rateLimits[$0] as? [String: Any]).flatMap(window) }
+            guard !windows.isEmpty else { continue }
+            return CodexUsage(windows: windows, planType: rateLimits["plan_type"] as? String, source: .localLog(mtime: mtime))
+        }
+        return nil
     }
 }

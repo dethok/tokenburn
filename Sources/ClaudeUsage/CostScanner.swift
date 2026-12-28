@@ -182,7 +182,8 @@ enum CostScanner {
     }
 
     // USD per million tokens, from https://platform.claude.com/docs/en/about-claude/pricing
-    // (checked 2026-12-28; past changes from the platform release notes). Cache writes are 1.25x (5m) and 2x (1h) the input price.
+    // (checked 2026-12-28; past prices from the release notes and archived copies of the official pages).
+    // Cache writes are 1.25x (5m) and 2x (1h) the input price.
     private struct Price { let input: Double; let output: Double; let cacheRead: Double }
 
     private static let priceTable: [String: PriceHistory<Price>] = {
@@ -206,7 +207,8 @@ enum CostScanner {
         return t
     }()
     private static let haikuLong = Price(input: 0.50, output: 2.50, cacheRead: 0.05)
-    private static let fastModels: Set<String> = ["fable-5-2", "mythos-5-2", "opus-5-6", "opus-5-5", "opus-5", "opus-4-8"] // 2x
+    private static let fastRate: [String: Double] = ["fable-5-2": 2, "mythos-5-2": 2, "opus-5-6": 2, "opus-5-5": 2, "opus-5": 2,
+                                                     "opus-4-8": 2, "opus-4-7": 6, "opus-4-6": 6]   // times standard
     private static let noGeoPremium: Set<String> = ["opus-4-5", "opus-4-1", "opus-4", "sonnet-4-5", "sonnet-4", "haiku-4-5"] // pre-4.6
 
     /// "us.anthropic.claude-opus-4-1-20250805-v1:0" -> "opus-4-1".
@@ -240,7 +242,7 @@ enum CostScanner {
 
         var usd = (input * p.input + output * p.output + cacheRead * p.cacheRead
             + write5m * 1.25 * p.input + write1h * 2 * p.input) / 1_000_000
-        if usage["speed"] as? String == "fast", fastModels.contains(model) { usd *= 2 }
+        if usage["speed"] as? String == "fast" { usd *= fastRate[model] ?? 1 }
         if usage["inference_geo"] as? String == "us", !noGeoPremium.contains(model) { usd *= 1.1 }
         let searches = (usage["server_tool_use"] as? [String: Any]).map { tokens($0, "web_search_requests") } ?? 0
         return usd + searches * webSearchUSD

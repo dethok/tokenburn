@@ -60,11 +60,13 @@ Costs will differ from 1.0.0, which used some wrong prices and counted some requ
 
 ## How cost is calculated
 
-- Token counts from your own Claude Code and Codex logs, multiplied by the official API prices (checked 27 December 2026).
+- Token counts from your own Claude Code and Codex logs, multiplied by the official API prices (checked 28 December 2026), using the price on the day of use. Web searches are included at $10 per 1,000.
+- Archived Codex chats are included, and forked chats are counted once.
 - Each request is counted once, even when the logs repeat it.
 - The total is Claude plus Codex.
 - Only logs still on disk count. Claude Code deletes them after 30 days by default (setting `cleanupPeriodDays`), so "All" rarely reaches further back for Claude.
-- Some background requests are never written to the logs, so the true figure is a little higher.
+- Left out: Claude Code runs some background requests it never writes to the logs. In our checks, sessions that had them came out about 5% below Claude Code's own figure.
+- Codex logs don't record Fast mode, so Fast usage is priced at the standard rate, which is half or less of the real price.
 - Models without a published price are shown as tokens, not dollars.
 - It is an estimate, not a bill.
 - It will not match Claude Code's `/cost`: that covers one session, while TokenBurn adds up every log on this Mac, plus Codex.
@@ -84,7 +86,7 @@ Use exactly the same text as in your shell profile, including any trailing slash
 
 TokenBurn runs entirely on your machine. It talks only to `api.anthropic.com` and `chatgpt.com`, using your existing local Claude Code / Codex CLI logins — it never asks you to sign in separately. Cost calculations are computed locally by reading your own session logs (`~/.claude/projects/`, `~/.codex/sessions/`); your logs are never uploaded. There is no telemetry, no analytics, and no third-party server in the loop.
 
-Apart from those requests, the one thing that leaves your Mac is the iPhone widget snapshot, and only if Scriptable's iCloud folder exists on this Mac. In that case the app writes `tokenburn-status.json` into it, and iCloud Drive syncs it. It contains your plan names, limit percentages and reset times, today's cost estimate for Claude and Codex, the recent history of your usage percentages, and when the limits were last fetched. No tokens, logins, prompts or file names.
+Apart from those requests, the one thing that leaves your Mac is the iPhone widget snapshot, and only if Scriptable's iCloud folder exists on this Mac. In that case the app writes `tokenburn-status.json` into it, and iCloud Drive syncs it. It contains your plan names, limit percentages and reset times, today's cost estimate for Claude and Codex and when it was worked out, the recent history of your usage percentages, and when the limits were last fetched. No tokens, logins, prompts or file names.
 
 TokenBurn uses the same undocumented usage endpoints the official Claude Code and Codex CLIs use internally. These aren't a published, stable API — they can change or break without notice.
 

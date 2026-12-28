@@ -26,6 +26,7 @@ private struct WidgetSnapshot: Codable {
     let codex: [SnapshotWindow]
     let costTodayUSD: SnapshotCost
     let samples: [UsageSample]
+    let costAsOf: Date?     // when the cost scan finished
 }
 
 enum SnapshotStore {
@@ -53,7 +54,7 @@ enum SnapshotStore {
     /// under their own older time, so costs stay current without hiding or freshening old limits.
     static func payload(claudePlan: String?, codexPlan: String?, claudeWindows: [UsageWindow], codexWindows: [CodexWindow],
                         costTodayClaude: Double?, costTodayCodex: Double?,
-                        claudeAsOf: Date?, codexAsOf: Date?, samples: [UsageSample], previous: Data?, now: Date) -> Data? {
+                        claudeAsOf: Date?, codexAsOf: Date?, costAsOf: Date? = nil, samples: [UsageSample], previous: Data?, now: Date) -> Data? {
         typealias Tool = (windows: [SnapshotWindow], asOf: Date?, plan: String?)
         func current(_ new: Tool, else old: Tool?) -> Tool {
             guard new.windows.isEmpty, let old, let asOf = old.asOf, now.timeIntervalSince(asOf) < 86400 else { return new }
@@ -75,13 +76,17 @@ enum SnapshotStore {
             claude: claude.windows,
             codex: codex.windows,
             costTodayUSD: SnapshotCost(claude: costTodayClaude, codex: costTodayCodex),
-            samples: samples
+            samples: samples,
+            costAsOf: costAsOf
         ))
     }
 
+    // Serial: writes land in the order the model made them, so the newest state wins.
+    private static let queue = DispatchQueue(label: "snapshot-write", qos: .utility)
+
     /// Called from the MainActor model at the end of each refresh cycle. Captures the already-
     /// fetched values synchronously, then does everything else (loading samples.json, encoding,
-    /// disk I/O) inside a detached task so it never blocks the main thread.
+    /// disk I/O) on the write queue so it never blocks the main thread.
     static func write(
         claudePlan: String?,
         codexPlan: String?,
@@ -90,14 +95,15 @@ enum SnapshotStore {
         costTodayClaude: Double?,
         costTodayCodex: Double?,
         claudeAsOf: Date?,
-        codexAsOf: Date?
+        codexAsOf: Date?,
+        costAsOf: Date?
     ) {
         let now = Date()
-        Task.detached(priority: .utility) {
+        queue.async {
             guard let data = payload(claudePlan: claudePlan, codexPlan: codexPlan, claudeWindows: claudeWindows,
                                      codexWindows: codexWindows, costTodayClaude: costTodayClaude,
                                      costTodayCodex: costTodayCodex,
-                                     claudeAsOf: claudeAsOf, codexAsOf: codexAsOf,
+                                     claudeAsOf: claudeAsOf, codexAsOf: codexAsOf, costAsOf: costAsOf,
                                      samples: SampleStore.load(), previous: try? Data(contentsOf: primaryURL), now: now) else { return }
             try? data.write(to: primaryURL, options: .atomic)
 

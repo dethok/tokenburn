@@ -90,6 +90,9 @@ if CommandLine.arguments.contains("--selftest") {
     check("pace: samples from before the last reset are ignored",
           pace(2, 5 * 3600 - 300, samples([(30, 80), (20, 90), (10, 95), (0, 2)])) == .none)
 
+    check("pace: a cap time already past is not shown",
+          pace(90, 3600, samples([(40, 50), (35, 70), (30, 90)])) == .none)
+
     let hourAgo = now.addingTimeInterval(-3600)
     check("gauge dims only after 15 minutes without a success",
           !LimitsDisplay.isGaugeStale(lastSuccess: now.addingTimeInterval(-14 * 60), now: now)
@@ -129,6 +132,23 @@ if CommandLine.arguments.contains("--selftest") {
           && kept["claudeAsOf"] as? String == snapIso.string(from: hourAgo) && kept["generatedAt"] as? String == snapIso.string(from: hourAgo)
           && (kept["costTodayUSD"] as? [String: Any])?["claude"] as? Double == 7)
     check("kept limits are dropped after a day", (offline(cost: 1, previous: good, at: now.addingTimeInterval(90000)).json["claude"] as? [Any])?.isEmpty == true)
+
+    let midnight = Calendar.current.startOfDay(for: now)
+    let before = midnight.addingTimeInterval(-10), after = midnight.addingTimeInterval(10)
+    check("a cost figure is current only on the day it was scanned",
+          LimitsDisplay.isCostCurrent(after, now: after) && !LimitsDisplay.isCostCurrent(before, now: after)
+          && !LimitsDisplay.isCostCurrent(nil, now: after))
+    check("cost rescan: skipped within 60s, unless the day changed",
+          LimitsDisplay.costScanDue(last: nil, now: after)
+          && !LimitsDisplay.costScanDue(last: after, now: after.addingTimeInterval(59))
+          && LimitsDisplay.costScanDue(last: after, now: after.addingTimeInterval(60))
+          && LimitsDisplay.costScanDue(last: before, now: after))
+    let scanned = SnapshotStore.payload(claudePlan: nil, codexPlan: nil, claudeWindows: [], codexWindows: [], costTodayClaude: 1,
+                                        costTodayCodex: nil, claudeAsOf: nil, codexAsOf: nil, costAsOf: hourAgo,
+                                        samples: [], previous: nil, now: now)!
+    check("snapshot carries the cost scan's own time",
+          (try! JSONSerialization.jsonObject(with: scanned) as! [String: Any])["costAsOf"] as? String == snapIso.string(from: hourAgo)
+          && offline(cost: 1, previous: scanned, at: now).json["costAsOf"] == nil)
 
     func costs(_ claude: Double?, _ codex: Double?, _ a: String?, _ b: String?) -> CostSummary {
         CostSummary(claude: claude, codex: codex, unpriced: [:], firstDay: [a, b].compactMap { $0 }.min(), claudeFirstDay: a, codexFirstDay: b)
@@ -377,6 +397,8 @@ if CommandLine.arguments.contains("--selftest") {
           close(readAt("s551", "2026-10-06T23:59:59.000Z"), 0.20) && close(readAt("s552", "2026-10-07T00:00:00.000Z"), 0.10))
     check("Opus 4.8 fast mode is 2x",
           close(CostScanner.cost(usage: usage(million, million, extra: ["speed": "fast"]), model: "claude-opus-4-8"), 60))
+    check("Opus 4.6 and 4.7 fast mode is 6x", ["claude-opus-4-6", "claude-opus-4-7"].allSatisfy {
+        close(CostScanner.cost(usage: usage(million, million, extra: ["speed": "fast"]), model: $0), 180) })
 
     func oneEach(_ name: String, _ model: String) -> CodexCostScanner.Result {   // 100k fresh, 100k cached, 10k out
         codex(name, ["a.jsonl": context(model) + event(200_000, 100_000, 10_000, total: 1)]).result
@@ -543,6 +565,13 @@ if CommandLine.arguments.contains("--selftest") {
     check("Codex bills only searches, once per call",
           close(cws.result.totalUSD, 0.03) && cwsInsights?.byModel.map(\.model) == ["web search"]
           && close(cwsInsights?.byModel.first?.usd, 0.03))
+    func limitsLine(_ pct: Int) -> String {
+        "{\"payload\":{\"rate_limits\":{\"primary\":{\"used_percent\":\(pct),\"window_minutes\":300,\"resets_at\":2000000000}}}}\n"
+    }
+    write("fallback/a.jsonl", Data(limitsLine(11).utf8) + Data(limitsLine(22).utf8) + badLine
+          + Data("{\"text\":\"what are rate_limits?\"}\n{\"rate_limits\":{}}\n{\"rate_limits\":".utf8))
+    check("offline Codex limits survive a bad byte and later lines that only mention rate_limits",
+          CodexFetcher.load(under: tmp.appendingPathComponent("fallback"))?.windows.map(\.usedPercent) == [22])
 
     try? FileManager.default.removeItem(at: tmp)
     exit(failures == 0 ? 0 : 1)

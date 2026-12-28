@@ -24,8 +24,9 @@ enum CodexCostScanner {
     }
 
     // Standard tier, USD per million tokens, from https://developers.openai.com/api/docs/pricing
-    // (checked 2026-12-28; past prices from archived copies of that page). `long`: above 272,000 input tokens (cached included) the whole request
-    // costs 2x input, 2x cached input and 1.5x output. `cached` nil: the page lists no discount.
+    // (checked 2026-12-28; past prices from archived copies of that page). `long`: above 272,000
+    // input tokens (cached included) the whole request costs 2x input, 2x cached input and 1.5x
+    // output. `cached` nil: the page lists no discount.
     // GPT-5.6 and GPT-6 also list a cache-write price, 1.25x input.
     // Only models the official pricing or model pages list — never guess.
     private struct Price {

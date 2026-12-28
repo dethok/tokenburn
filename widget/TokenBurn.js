@@ -46,6 +46,14 @@ function pick(windows, re) {
   return windows.find((w) => re.test(w.id) || re.test(w.label)) || null;
 }
 
+// Window length, read off its label; null = unknown, so no pace marker.
+function windowMsOf(win) {
+  if (/week/i.test(win.label)) return WEEK_MS;
+  if (/session/i.test(win.label)) return SESSION_MS;
+  const m = /^(\d+) days$|^Window (\d+)m$/.exec(win.label);
+  return m ? (m[1] ? m[1] * 24 * HOUR : m[2] * 60000) || null : null;
+}
+
 // Fraction of the window already elapsed (0..1), from its reset time; null off-window.
 function elapsedFrac(win, windowMs) {
   if (!win || !win.resetsAt || !windowMs) return null;
@@ -74,8 +82,7 @@ function heroOf(status) {
   const tool = claude.length ? "claude" : "codex";
   const running = status[tool].filter((w) => !isExpired(w));
   const win = (running.length ? running : status[tool]).reduce((a, b) => (b.usedPct > a.usedPct ? b : a));
-  const windowMs = /week/i.test(win.label) ? WEEK_MS : /session/i.test(win.label) ? SESSION_MS : null;
-  return { tool, win, windowMs, label: tool === "codex" ? `Codex · ${win.label.toLowerCase()}` : win.label };
+  return { tool, win, windowMs: windowMsOf(win), label: tool === "codex" ? `Codex · ${win.label.toLowerCase()}` : win.label };
 }
 
 // The Mac's pace words and thresholds.
@@ -411,8 +418,11 @@ function buildMedium(status) {
   addFreshnessDot(head, status, (status.claude || []).length ? "claude" : "codex");
   head.addSpacer();
   const c = status.costTodayUSD || {};
-  if (c.claude != null || c.codex != null) {
-    const cost = head.addText(`today $${((c.claude ?? 0) + (c.codex ?? 0)).toFixed(0)}`);
+  // Only a figure scanned on this phone's current day is "today" (a sleeping Mac sends old ones).
+  const costDay = new Date(status.costAsOf || status.generatedAt).toDateString();
+  if (costDay === new Date().toDateString() && (c.claude != null || c.codex != null)) {
+    // Each tool rounds, then they add, as the Mac does.
+    const cost = head.addText(`today $${Math.round(c.claude ?? 0) + Math.round(c.codex ?? 0)}`);
     cost.font = Font.mediumSystemFont(10);
     cost.textColor = GRAY;
   }
@@ -448,7 +458,7 @@ function buildMedium(status) {
   const codexWeekly = pick(status.codex, /week/i) || (status.codex || [])[0];
   if (codexWeekly) {
     colR.addSpacer(5);
-    addWindowRow(colR, "codex", codexWeekly, WEEK_MS, BAR_W, ageMin(status, "codex"));
+    addWindowRow(colR, "codex", codexWeekly, windowMsOf(codexWeekly), BAR_W, ageMin(status, "codex"));
   }
 
   return w;

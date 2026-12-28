@@ -766,8 +766,7 @@ private struct InsightsView: View {
         }
     }
 
-    // "By folder" — attribution is by working directory, not a real project registry; family-
-    // grouped in CostScanner (alias table + hyphen-prefix clustering) before this ever sees it.
+    // "By folder" — attribution is by working directory, not a real project registry.
     private func byFolder(_ projects: [CostScanner.ProjectCost], total: Double) -> some View {
         let shares = roundedShares(projects.map(\.costUSD), total: total)
         return VStack(alignment: .leading, spacing: 8) {
@@ -979,7 +978,7 @@ struct PopoverContentView: View {
                 }
             }
             let today = (model.todayCostUSD ?? 0).rounded() + (model.codexTodayCostUSD ?? 0).rounded()
-            if today > 0 {
+            if model.costIsToday && today > 0 {
                 Text("today \(dollars(today))")
                     .font(.system(size: 11))
                     .monospacedDigit()
@@ -1041,11 +1040,17 @@ struct PopoverContentView: View {
                 .lineLimit(2)
                 .fixedSize(horizontal: false, vertical: true)
                 .foregroundStyle(Color.textMuted(colorScheme))
-            // Claude's age is in its section header; a Codex figure up here carries its own.
-            if let w, w.id.hasPrefix("codex:"), LimitsDisplay.isGaugeStale(lastSuccess: asOf, now: model.now) {
-                Text(LimitsDisplay.status(lastSuccess: asOf, failed: true, now: model.now))
+            // An old figure says so up here too: Claude by its section header's rule, Codex by age.
+            if let w, w.id.hasPrefix("codex:") {
+                if LimitsDisplay.isGaugeStale(lastSuccess: asOf, now: model.now) {
+                    Text(LimitsDisplay.status(lastSuccess: asOf, failed: true, now: model.now))
+                        .font(.system(size: 11))
+                        .foregroundStyle(Color.statusAmber)
+                }
+            } else if w != nil, claudeStatus.text != "live" {
+                Text(claudeStatus.text)
                     .font(.system(size: 11))
-                    .foregroundStyle(Color.statusAmber)
+                    .foregroundStyle(claudeStatus.color)
             }
             HeroRingGauge(pct: pct, pacePct: isSession && pct != nil ? expectedPct(resetsAt: w?.resetsAt, windowDays: 5.0 / 24.0) : nil)
             if w == nil && model.windows.isEmpty && model.codexWindows.isEmpty {

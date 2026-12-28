@@ -61,7 +61,9 @@ enum LimitsDisplay {
         // This 5h window only, and recent enough for sessionETA to have a slope to judge.
         let current = samples.filter { $0.ts >= resetsAt.addingTimeInterval(-5 * 3600) && now.timeIntervalSince($0.ts) <= 45 * 60 }
         guard current.count >= 3 else { return .none }
-        if let eta = SampleStore.sessionETA(samples: current, now: now), shouldShowETA(eta, resetsAt: resetsAt) { return .caps(eta) }
+        if let eta = SampleStore.sessionETA(samples: current, now: now), shouldShowETA(eta, resetsAt: resetsAt) {
+            return eta > now ? .caps(eta) : .none   // old samples can put the cap time behind us
+        }
         return .withinPace
     }
 
@@ -75,6 +77,16 @@ enum LimitsDisplay {
         let named = codex.map { UsageWindow(id: "codex:\($0.id)", label: "Codex · \($0.label.lowercased())",
                                             utilization: $0.usedPercent, resetsAt: $0.resetsAt) }
         return (headline(named, now: now), codexAsOf)
+    }
+
+    /// "Today", 7D and 30D belong to the day they were scanned.
+    static func isCostCurrent(_ asOf: Date?, now: Date) -> Bool {
+        asOf.map { Calendar.current.isDate($0, inSameDayAs: now) } ?? false
+    }
+
+    static func costScanDue(last: Date?, now: Date) -> Bool {
+        guard let last else { return true }
+        return !isCostCurrent(last, now: now) || now.timeIntervalSince(last) >= 60
     }
 
     /// The soonest reset worth one extra fetch 30s after it. `done` = the last one fetched for;
@@ -404,6 +416,8 @@ final class UsageModel {
     private(set) var codexAsOf: Date?   // when the Codex numbers were true: live fetch time or log mtime
 
     var isCostComputing = false
+    private(set) var costAsOf: Date?   // when the last cost scan finished
+    var costIsToday: Bool { LimitsDisplay.isCostCurrent(costAsOf, now: now) }
     var todayCostUSD: Double?      // always day-granular (from the 7d range) — the "All" range may bucket by week
     var codexTodayCostUSD: Double?
 
@@ -428,6 +442,16 @@ final class UsageModel {
         timer = Timer.scheduledTimer(withTimeInterval: 300, repeats: true) { [weak self] _ in
             Task { @MainActor in await self?.refreshOnTimer() }
         }
+        // A new day or a wake from sleep: don't wait for the next tick.
+        for (center, name) in [(NotificationCenter.default, Notification.Name.NSCalendarDayChanged),
+                               (NSWorkspace.shared.notificationCenter, NSWorkspace.didWakeNotification)] {
+            _ = center.addObserver(forName: name, object: nil, queue: .main) { [weak self] _ in
+                Task { @MainActor in
+                    self?.tick()
+                    await self?.refreshCost()
+                }
+            }
+        }
     }
 
     /// Full refresh incl. the (expensive) local cost scan — only from the manual refresh button.
@@ -437,10 +461,11 @@ final class UsageModel {
         await refreshCost()
     }
 
-    /// Popover-open trigger: skips if the last attempt was under 60s ago. A 429 backoff holds
+    /// Popover-open trigger: limits and cost each skip if done under 60s ago. A 429 backoff holds
     /// back only the Claude fetch.
     func refreshOnPopoverOpen() async {
         tick()
+        if LimitsDisplay.costScanDue(last: costAsOf, now: now) { Task { await refreshCost() } }
         if let last = lastAttemptDate, Date().timeIntervalSince(last) < 60 { return }
         await refresh(claude: !isInBackoff)
     }
@@ -474,21 +499,27 @@ final class UsageModel {
     func refreshCost() async {
         guard !isCostComputing else { return }
         isCostComputing = true
-        let (claude, codex) = await Task.detached(priority: .utility) {
-            CostScanner.scan()
-            CodexCostScanner.scan()
-            var claude: [InsightsRange: CostScanner.Insights] = [:]
-            var codex: [InsightsRange: CodexCostScanner.Insights] = [:]
-            for range in InsightsRange.allCases {
-                claude[range] = CostScanner.insights(range: range)
-                codex[range] = CodexCostScanner.insights(range: range)
-            }
-            return (claude, codex)
-        }.value
-        insightsByRange = claude
-        codexInsightsByRange = codex
-        todayCostUSD = claude[.last7].flatMap { $0.hasData ? $0.dailyLast30.last?.costUSD : nil }
-        codexTodayCostUSD = codex[.last7].flatMap { $0.hasData ? $0.dailyLast30.last?.usd : nil }
+        var started: Date
+        repeat {   // midnight passing mid-scan: the figures are yesterday's, so go again
+            started = Date()
+            let (claude, codex) = await Task.detached(priority: .utility) {
+                CostScanner.scan()
+                CodexCostScanner.scan()
+                var claude: [InsightsRange: CostScanner.Insights] = [:]
+                var codex: [InsightsRange: CodexCostScanner.Insights] = [:]
+                for range in InsightsRange.allCases {
+                    claude[range] = CostScanner.insights(range: range)
+                    codex[range] = CodexCostScanner.insights(range: range)
+                }
+                return (claude, codex)
+            }.value
+            insightsByRange = claude
+            codexInsightsByRange = codex
+            todayCostUSD = claude[.last7].flatMap { $0.hasData ? $0.dailyLast30.last?.costUSD : nil }
+            codexTodayCostUSD = codex[.last7].flatMap { $0.hasData ? $0.dailyLast30.last?.usd : nil }
+            tick()
+            costAsOf = LimitsDisplay.isCostCurrent(started, now: now) ? now : started
+        } while !costIsToday
         isCostComputing = false
         writeSnapshot()
     }
@@ -499,16 +530,19 @@ final class UsageModel {
             codexPlan: codexPlanType,
             claudeWindows: windows,
             codexWindows: codexWindows,
-            costTodayClaude: todayCostUSD,
-            costTodayCodex: codexTodayCostUSD,
+            costTodayClaude: costIsToday ? todayCostUSD : nil,
+            costTodayCodex: costIsToday ? codexTodayCostUSD : nil,
             claudeAsOf: lastFetchDate,
-            codexAsOf: codexAsOf
+            codexAsOf: codexAsOf,
+            costAsOf: costAsOf
         )
     }
 
-    /// The one source for the hero and the Insights headline. nil while the first scan runs.
+    /// The one source for the hero and the Insights headline. nil while the first scan runs, and
+    /// for 7D/30D until the first scan of a new day finishes.
     func costSummary(_ range: InsightsRange) -> CostSummary? {
-        guard let claude = insightsByRange[range], let codex = codexInsightsByRange[range] else { return nil }
+        guard range == .all || costIsToday,
+              let claude = insightsByRange[range], let codex = codexInsightsByRange[range] else { return nil }
         return CostSummary(
             claude: claude.hasData ? claude.rangeTotal : nil,
             codex: codex.hasData ? codex.rangeTotalUSD : nil,
