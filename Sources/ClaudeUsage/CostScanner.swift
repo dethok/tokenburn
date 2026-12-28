@@ -38,8 +38,10 @@ enum AppPaths {
 enum LogReader {
     struct File { let path: String; let url: URL; let size: Int64; let mtime: Double } // path is relative to the root
 
-    static func files(under root: URL) -> [File] {
+    /// nil when the folder is there but can't be read: that isn't "no logs".
+    static func files(under root: URL) -> [File]? {
         let root = root.resolvingSymlinksInPath()
+        if FileManager.default.fileExists(atPath: root.path), !FileManager.default.isReadableFile(atPath: root.path) { return nil }
         guard let enumerator = FileManager.default.enumerator(atPath: root.path) else { return [] }
         var files: [File] = []
         for case let path as String in enumerator where path.hasSuffix(".jsonl") && !path.hasPrefix(".") && !path.contains("/.") {
@@ -253,6 +255,7 @@ enum CostScanner {
         f.locale = Locale(identifier: "en_US_POSIX")
         f.dateFormat = "yyyy-MM-dd"
         f.timeZone = .autoupdatingCurrent
+        f.isLenient = true   // where clocks change at midnight, that day has no 00:00 to parse
         return f
     }()
 
@@ -344,9 +347,10 @@ enum CostScanner {
         var newCache: [String: CacheEntry] = [:]
         var result = Result()
         let files = LogReader.files(under: root)
-        result.fileCount = files.count
+        if files == nil { newCache = cache }   // keep the last figures, retry next scan
+        result.fileCount = files?.count ?? cache.count
 
-        for file in files {
+        for file in files ?? [] {
             if !forceFull, let cached = cache[file.path], cached.size == file.size, cached.mtime == file.mtime {
                 newCache[file.path] = cached
                 continue

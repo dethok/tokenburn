@@ -123,6 +123,7 @@ enum CodexCostScanner {
         var firstSeenModel: String?
         var previousTotal: NSDictionary?
         var pending: [Turn] = []
+        var occurrences: [String: Int] = [:]
 
         func record(_ key: UInt64, _ date: Date, _ model: String, _ bucket: Bucket) {
             events.append(Event(key: key, time: date.timeIntervalSince1970,
@@ -174,14 +175,15 @@ enum CodexCostScanner {
                 previousTotal = total
             }
             func count(_ key: String) -> Int64 { (last[key] as? NSNumber)?.int64Value ?? 0 }
-            let date = LogReader.date(of: obj["timestamp"]) ?? Date(timeIntervalSince1970: mtime)
-            // Without a running total only an exact copy (same timestamp) can be recognised.
-            let identity = total.map(numbers) ?? obj["timestamp"] as? String ?? ""
-            let turn: Turn = (key: LogReader.stableHash(identity + "|" + numbers(last)), date: date,
+            // Post-compaction estimates carry only total_tokens — not billed usage.
+            guard count("input_tokens") + count("output_tokens") > 0 else { return }
+            // Numbered, so equal turns in one chat stay apart; a fork replays them in the same order.
+            let identity = numbers(total) + "|" + numbers(last)
+            occurrences[identity, default: 0] += 1
+            let turn: Turn = (key: LogReader.stableHash("\(identity)#\(occurrences[identity]!)"),
+                              date: LogReader.date(of: obj["timestamp"]) ?? Date(timeIntervalSince1970: mtime),
                               input: count("input_tokens"), cached: count("cached_input_tokens"),
                               write: count("cache_write_input_tokens"), output: count("output_tokens"))
-            // Post-compaction estimates carry only total_tokens — not billed usage.
-            guard turn.input + turn.output > 0 else { return }
             if let currentModel { price(turn, model: currentModel) } else { pending.append(turn) }
         }
 
@@ -237,13 +239,20 @@ enum CodexCostScanner {
         let cache: [String: CacheEntry] = LogReader.loadCache(cacheURL, version: cacheVersion, root: root) ?? [:]
         var newCache: [String: CacheEntry] = [:]
         var result = Result()
-        var files = LogReader.files(under: root).map { (key: $0.path, file: $0) }
+        var files: [(key: String, file: LogReader.File)] = []
+        func list(_ folder: URL, prefix: String) {
+            if let found = LogReader.files(under: folder) {
+                files += found.map { (key: prefix + $0.path, file: $0) }
+            } else {   // keep its last figures, retry next scan
+                newCache.merge(cache.filter { $0.key.hasPrefix("archived/") == !prefix.isEmpty }) { $1 }
+            }
+        }
+        list(root, prefix: "")
         // Archiving a chat moves it next door.
         if root.lastPathComponent == "sessions" {
-            let archive = root.deletingLastPathComponent().appendingPathComponent("archived_sessions")
-            files += LogReader.files(under: archive).map { (key: "archived/" + $0.path, file: $0) }
+            list(root.deletingLastPathComponent().appendingPathComponent("archived_sessions"), prefix: "archived/")
         }
-        result.fileCount = files.count
+        result.fileCount = files.count + newCache.count
 
         for (key, file) in files {
             if !forceFull, let cached = cache[key], cached.size == file.size, cached.mtime == file.mtime {

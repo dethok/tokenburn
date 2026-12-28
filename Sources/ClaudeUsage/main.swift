@@ -451,6 +451,13 @@ if CommandLine.arguments.contains("--selftest") {
     setAttributes("locked/p/a.jsonl", [.posixPermissions: 0o644])
     setAttributes("locked/p/b.jsonl", [.posixPermissions: 0o644])
     check("an unreadable Claude file keeps its last figures and is retried", close(whileLocked, 25) && close(rescanLocked(), 75))
+    let rootCx = codex("rootcx", ["a.jsonl": context("gpt-5.5") + turn])
+    setAttributes("locked", [.posixPermissions: 0])
+    setAttributes("rootcx", [.posixPermissions: 0])
+    let rootLocked = (rescanLocked(), CodexCostScanner.scan(root: tmp.appendingPathComponent("rootcx"), cacheURL: rootCx.cache).totalUSD)
+    setAttributes("locked", [.posixPermissions: 0o755])
+    setAttributes("rootcx", [.posixPermissions: 0o755])
+    check("an unreadable log folder keeps the last figures", close(rootLocked.0, 75) && close(rootLocked.1, 1.55))
     write("lockedcx/a.jsonl", context("gpt-5.5") + turn)
     setAttributes("lockedcx/a.jsonl", [.posixPermissions: 0])
     let lockedCx = codex("lockedcx", [:])
@@ -498,6 +505,10 @@ if CommandLine.arguments.contains("--selftest") {
     let idleCxBars = CodexCostScanner.insights(cacheURL: idleCx.cache)!.dailyLast30
     check("All chart has a bar for every idle day up to today",
           idleBars.count == 11 && idleBars.last?.costUSD == 0 && idleCxBars.count == 11 && idleCxBars.last?.tokens == 0)
+    // Some zones change their clocks at midnight, so that day has no 00:00.
+    CostScanner.dayFormatter.timeZone = TimeZone(identifier: "America/Havana")
+    check("a day without a midnight can still be read", CostScanner.dayFormatter.date(from: "2026-03-08") != nil)
+    CostScanner.dayFormatter.timeZone = .autoupdatingCurrent
     let idleLong = claude("idlelong", ["p/a.jsonl": request("i2", million, ts: ago(100))])
     let idleLongCx = codex("idlelongcx", ["a.jsonl": context("gpt-5.5") + event(1000, 0, 0, total: 1, daysAgo: 100)])
     check("All chart has a bar for every idle week",
@@ -531,6 +542,15 @@ if CommandLine.arguments.contains("--selftest") {
     check("identical but unrelated sessions, and subagents, are never merged",
           tokens("same", ["a.jsonl": meta("A") + luna + turns(1, at: 0), "b.jsonl": meta("B") + luna + turns(1, at: 0),
                           "s.jsonl": meta("S", parentThread: "A") + luna + turns(1, at: 0)]) == 3000)
+    // A counter that starts over repeats its numbers; so do turns logged without a running total.
+    let restarted = turns(1, at: 5) + turns(2, at: 5) + turns(1, at: 4) + turns(2, at: 4)
+    check("a restarted counter's turns all count, and a fork's copy of them doesn't",
+          tokens("restart", ["p.jsonl": meta("P") + luna + restarted]) == 4000
+          && tokens("restartfork", ["p.jsonl": meta("P") + luna + restarted,
+                                    "c.jsonl": meta("C", forkedFrom: "P") + meta("P") + luna + restarted + turns(9, at: 1)]) == 5000)
+    let bare = json(["type": "event_msg", "payload": ["type": "token_count", "info": ["last_token_usage": ["input_tokens": 1000]]]])
+    check("turns without a time or a running total all count", tokens("bare", ["a.jsonl": meta("A") + luna + bare + bare]) == 2000)
+
     write("home/archived_sessions/rollout-p.jsonl", parentLog)
     write("home/archived_sessions/rollout-q.jsonl", meta("Q") + luna + turns(7, at: 0))
     check("archived sessions count, and a chat in both places counts once", tokens("home/sessions", ["p.jsonl": parentLog]) == 3000)
