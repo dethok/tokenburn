@@ -296,6 +296,19 @@ if CommandLine.arguments.contains("--selftest") {
         return (CostScanner.scan(root: tmp.appendingPathComponent(name), cacheURL: cache), cache)
     }
 
+    // A write limit stands in for a full disk: both make the write fail part-way.
+    var oldLimit = rlimit()
+    getrlimit(RLIMIT_FSIZE, &oldLimit)
+    var smallLimit = rlimit(rlim_cur: 20, rlim_max: oldLimit.rlim_max)
+    let logURL = tmp.appendingPathComponent("app.log")
+    write("app.log", Data("first\n".utf8))
+    signal(SIGXFSZ, SIG_IGN)
+    setrlimit(RLIMIT_FSIZE, &smallLimit)
+    EventLog.append(source: "claude", ok: true, detail: "no room for this line", to: logURL)
+    setrlimit(RLIMIT_FSIZE, &oldLimit)
+    EventLog.append(source: "codex", ok: true, detail: "after", to: logURL)
+    check("a full disk does not stop the log or the app", (try? String(contentsOf: logURL, encoding: .utf8))?.hasSuffix("| codex | ok after\n") == true)
+
     check("growing multi-line output counts once, at its highest",
           close(claude("grow", ["p/a.jsonl": request("g", 10) + request("g", 5000) + request("g", 200)]).result.totalUSD, 0.125))
     check("same request in two files counts once",

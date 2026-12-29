@@ -303,13 +303,15 @@ enum EventLog {
 
     /// "ISO8601 | claude|codex | ok N windows" or "... | err <short reason>". `detail` never
     /// contains tokens or response bodies — only counts and the existing short error messages.
-    static func append(source: String, ok: Bool, detail: String) {
+    static func append(source: String, ok: Bool, detail: String, to url: URL = url) {
         let line = "\(iso.string(from: Date())) | \(source) | \(ok ? "ok" : "err") \(detail)\n"
         guard let data = line.data(using: .utf8) else { return }
         if let handle = try? FileHandle(forWritingTo: url) {
             defer { try? handle.close() }
-            handle.seekToEndOfFile()
-            handle.write(data)
+            // The throwing calls: the older ones raise an exception on a full disk, which Swift can't
+            // catch and which stopped every later refresh.
+            _ = try? handle.seekToEnd()
+            try? handle.write(contentsOf: data)
         } else {
             try? data.write(to: url)
         }
@@ -446,6 +448,8 @@ final class UsageModel {
     var gaugeImage: NSImage?                      // rasterized menu-bar gauge — see updateGaugeImage()
     private var lastRenderedGauge: String?
     var menuBarIsDark = true { didSet { updateGaugeImage() } }   // the status button's appearance
+
+    var panelOpen = false
 
     private var timer: Timer?
     private var resetTask: Task<Void, Never>?

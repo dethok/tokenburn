@@ -237,6 +237,32 @@ private struct HatchOverlay: View {
     }
 }
 
+/// False while the panel is hidden: a repeating animation would keep drawing it all day.
+private struct PanelOpenKey: EnvironmentKey { static let defaultValue = true }
+extension EnvironmentValues {
+    var panelOpen: Bool {
+        get { self[PanelOpenKey.self] }
+        set { self[PanelOpenKey.self] = newValue }
+    }
+}
+
+/// Slow specular sweep, masked to the fill by BarView's frame + clipShape.
+private struct Sweep: View {
+    let fillWidth: CGFloat
+    @State private var on = false
+
+    var body: some View {
+        LinearGradient(
+            colors: [.clear, .white.opacity(0.12), .clear],
+            startPoint: .leading, endPoint: .trailing
+        )
+        .frame(width: max(fillWidth * 0.5, 6))
+        .offset(x: on ? fillWidth : -fillWidth * 0.5)
+        .animation(.linear(duration: 2.5).repeatForever(autoreverses: false), value: on)
+        .onAppear { on = true }
+    }
+}
+
 private struct BarView: View {
     let pct: Int
     let color: Color
@@ -244,8 +270,8 @@ private struct BarView: View {
     var paceMarkerPct: Double?   // weekly tiles only — theoretical even-burn position, 0-100
     @Environment(\.colorScheme) private var colorScheme
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    @Environment(\.panelOpen) private var panelOpen
     @State private var animatedPct: Int = 0
-    @State private var sweepOn = false
 
     var body: some View {
         GeometryReader { geo in
@@ -255,16 +281,7 @@ private struct BarView: View {
                 Capsule()
                     .fill(color)
                     .overlay(alignment: .leading) {
-                        if !reduceMotion {
-                            // Slow specular sweep, masked to the fill by the frame+clipShape below.
-                            LinearGradient(
-                                colors: [.clear, .white.opacity(0.12), .clear],
-                                startPoint: .leading, endPoint: .trailing
-                            )
-                            .frame(width: max(fillWidth * 0.5, 6))
-                            .offset(x: sweepOn ? fillWidth : -fillWidth * 0.5)
-                            .animation(.linear(duration: 2.5).repeatForever(autoreverses: false), value: sweepOn)
-                        }
+                        if panelOpen && !reduceMotion { Sweep(fillWidth: fillWidth) }
                     }
                     .frame(width: fillWidth)
                     .clipShape(Capsule())
@@ -296,7 +313,6 @@ private struct BarView: View {
         .frame(height: height)
         .onAppear {
             withAnimation(fillSpring) { animatedPct = pct }
-            if !reduceMotion { sweepOn = true }
         }
         .onChange(of: pct) { _, newValue in
             withAnimation(fillSpring) { animatedPct = newValue }
@@ -901,6 +917,7 @@ struct PopoverContentView: View {
         }
         .padding(16)
         .frame(width: 360)
+        .environment(\.panelOpen, model.panelOpen)
         // Material: on macOS 26+, real Liquid Glass (.glassEffect) is the SOLE material — the
         // panel skips its NSVisualEffectView entirely on that OS (see AppDelegate.makePanel) so
         // the two don't stack into a muddy double-blur. On macOS <26: unchanged — the
@@ -1403,6 +1420,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     }
 
     private func showPanel() {
+        model.panelOpen = true
         fitPanel()
 
         panel.makeKeyAndOrderFront(nil)
@@ -1412,6 +1430,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
 
     private func hidePanel() {
         panel.orderOut(nil)
+        model.panelOpen = false
         stopOutsideMonitors()
     }
 
