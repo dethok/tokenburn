@@ -1,0 +1,28 @@
+# A build that only works on one Xcode locks users out: 1.1.1 did not build on macOS 15 (Swift 6.2), and
+# the macOS 27 SDK does not build plain `@State` with only the Command Line Tools.
+name: build
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { os: macos-15, tools: /Applications/Xcode_26.0.1.app }
+          - { os: macos-26, tools: /Library/Developer/CommandLineTools }
+          - { os: xcode-27, tools: /Library/Developer/CommandLineTools }
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+      - run: sudo xcode-select -s ${{ matrix.tools }} && swift --version
+      - run: swift build -c release
+      - run: .build/release/TokenBurn --selftest

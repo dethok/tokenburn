@@ -260,12 +260,13 @@ if CommandLine.arguments.contains("--selftest") {
               && close(CostScanner.cost(usage: usage(w1: million), model: id), w1))
     }
     let haiku = "claude-haiku-5-5"
-    check("haiku 5.5 at exactly 100k prompt uses the small tier",
-          close(CostScanner.cost(usage: usage(20_000, 10_000, read: 40_000, w5: 30_000, w1: 10_000), model: haiku),
-                (20_000 * 0.10 + 10_000 * 0.50 + 40_000 * 0.01 + 30_000 * 0.125 + 10_000 * 0.20) / 1e6))
-    check("haiku 5.5 over 100k prompt uses the large tier",
-          close(CostScanner.cost(usage: usage(20_001, 10_000, read: 40_000, w5: 30_000, w1: 10_000), model: haiku),
-                (20_001 * 0.50 + 10_000 * 2.50 + 40_000 * 0.05 + 30_000 * 0.625 + 10_000 * 1) / 1e6))
+    // Sums written out per part (input, output, read, 5m, 1h write): Swift 6.2 gives up on type-checking one long expression.
+    let atLimit = CostScanner.cost(usage: usage(20_000, 10_000, read: 40_000, w5: 30_000, w1: 10_000), model: haiku)
+    let smallTier: [Double] = [0.002, 0.005, 0.0004, 0.00375, 0.002]
+    check("haiku 5.5 at exactly 100k prompt uses the small tier", close(atLimit, smallTier.reduce(0, +)))
+    let overLimit = CostScanner.cost(usage: usage(20_001, 10_000, read: 40_000, w5: 30_000, w1: 10_000), model: haiku)
+    let largeTier: [Double] = [0.0100005, 0.025, 0.002, 0.01875, 0.01]
+    check("haiku 5.5 over 100k prompt uses the large tier", close(overLimit, largeTier.reduce(0, +)))
     check("fast mode", close(CostScanner.cost(usage: usage(million, million, read: million, extra: ["speed": "fast"]), model: "claude-opus-5"), 61))
     check("inference_geo us is 1.1x", close(CostScanner.cost(usage: usage(0, million, extra: ["inference_geo": "us"]), model: "claude-opus-4-8"), 27.5))
     check("web search is $10 per 1,000",
@@ -854,4 +855,4 @@ if let flagIndex = CommandLine.arguments.firstIndex(of: "--glass-preview") {
     exit(exitCode)
 }
 
-ClaudeUsageApp.main()
+MainActor.assumeIsolated { runMenuBarApp() }

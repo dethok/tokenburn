@@ -9,7 +9,7 @@ bash build.sh
 ```
 
 `build.sh` runs `swift build -c release` and assembles `~/Applications/TokenBurn.app`. You need
-Xcode Command Line Tools (`xcode-select --install`). No other dependencies — it's a single Swift
+Swift 6.2 or later; the README says how to get it. No other dependencies — it's a single Swift
 package (`Package.swift`), no third-party libraries.
 
 Run the app's offline self-check any time: `.build/release/TokenBurn --selftest`.
@@ -32,6 +32,6 @@ compiler will flag anything that needs a guard.
 - Keep diffs scoped to one change.
 - Run `.build/release/TokenBurn --selftest` before opening a PR — it must pass.
 - If you touch anything version-gated, say in the PR description which macOS versions you
-  actually ran it on (CI only builds; it can't verify pre-26 runtime behavior).
+  actually ran it on (CI only builds and runs the self-test; it never opens the panel).
 - No new dependencies without discussion first — this stays a single-package, stdlib+AppKit/
   SwiftUI-only project.

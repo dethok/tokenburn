@@ -3,6 +3,10 @@ import AppKit
 import ServiceManagement
 import Observation
 
+/// Use this instead of `@State`: the macOS 27 SDK makes `@State` a macro whose plugin only comes with
+/// Xcode, so a Mac with just the Command Line Tools could not build the app.
+typealias ViewState<Value> = SwiftUI.State<Value>
+
 // MARK: - Design tokens
 
 extension Color {
@@ -249,7 +253,7 @@ extension EnvironmentValues {
 /// Slow specular sweep, masked to the fill by BarView's frame + clipShape.
 private struct Sweep: View {
     let fillWidth: CGFloat
-    @State private var on = false
+    @ViewState private var on = false
 
     var body: some View {
         LinearGradient(
@@ -271,7 +275,7 @@ private struct BarView: View {
     @Environment(\.colorScheme) private var colorScheme
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @Environment(\.panelOpen) private var panelOpen
-    @State private var animatedPct: Int = 0
+    @ViewState private var animatedPct: Int = 0
 
     var body: some View {
         GeometryReader { geo in
@@ -532,7 +536,7 @@ private struct HeroRingGauge: View {
     let pct: Int? // nil = no data: empty ring and "—"
     var pacePct: Double? = nil // 0-100, nil = no pace marker (unknown window length)
     @Environment(\.colorScheme) private var colorScheme
-    @State private var animatedPct: Int = 0
+    @ViewState private var animatedPct: Int = 0
     private var color: Color { pct.map { hue(for: $0) } ?? Color.textMuted(colorScheme) }
 
     // "%" reads as a superscripted unit — smaller, baseline-raised — while the numeral keeps the
@@ -746,7 +750,7 @@ private struct InsightsView: View {
                 HStack(alignment: .bottom, spacing: layout.gap) {
                     ForEach(bars, id: \.day) { b in
                         RoundedRectangle(cornerRadius: 3)
-                            .fill(b.day == todayKey ? Color.white : Color.statusGreen)
+                            .fill(b.day != todayKey ? Color.statusGreen : colorScheme == .dark ? .white : Color.textPrimary(colorScheme))
                             .frame(width: layout.bar, height: b.value > 0 ? max(3, 40 * CGFloat(b.value / top)) : 1.5)
                     }
                 }
@@ -860,7 +864,7 @@ struct PopoverContentView: View {
 
     // Not private: AppDelegate's debug auto-open (TOKENBURN_DEBUG_TAB) picks a starting tab.
     enum Tab { case limits, insights }
-    @State private var selectedTab: Tab
+    @ViewState private var selectedTab: Tab
 
     /// Called when the content's height changes, so the panel can be resized to match.
     var onResize: () -> Void = {}
@@ -872,7 +876,7 @@ struct PopoverContentView: View {
     }
 
     // One range for the hero total and everything in Insights.
-    @State private var heroRange: InsightsRange = .all
+    @ViewState private var heroRange: InsightsRange = .all
 
     private var remainingWindows: [UsageWindow] {
         model.windows
@@ -1436,6 +1440,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
 
     private func startOutsideMonitors() {
         outsideClickMonitor = NSEvent.addGlobalMonitorForEvents(matching: [.leftMouseDown, .rightMouseDown]) { [weak self] _ in
+            // macOS 27 also reports clicks on our own icon here; hiding now would make the icon's action reopen the panel.
+            if let button = self?.statusItem.button, let frame = button.window?.convertToScreen(button.frame),
+               frame.contains(NSEvent.mouseLocation) { return }
             self?.hidePanel()
         }
         keyMonitor = NSEvent.addLocalMonitorForEvents(matching: [.keyDown]) { [weak self] event in
@@ -1453,10 +1460,18 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     }
 }
 
-struct ClaudeUsageApp: App {
-    @NSApplicationDelegateAdaptor(AppDelegate.self) private var appDelegate
-
-    var body: some Scene {
-        Settings { EmptyView() }
-    }
+/// Plain AppKit start instead of a SwiftUI `App`: that needs a scene, and macOS 27 opens even an
+/// empty Settings scene as a blank window at launch.
+@MainActor
+func runMenuBarApp() {
+    let app = NSApplication.shared
+    app.setActivationPolicy(.accessory)
+    let appMenu = NSMenu()   // never shown; it makes Cmd-Q work while the panel is open
+    appMenu.addItem(withTitle: "Quit TokenBurn", action: #selector(NSApplication.terminate(_:)), keyEquivalent: "q")
+    let mainMenu = NSMenu()
+    mainMenu.addItem(withTitle: "", action: nil, keyEquivalent: "").submenu = appMenu
+    app.mainMenu = mainMenu
+    let delegate = AppDelegate()
+    app.delegate = delegate
+    withExtendedLifetime(delegate) { app.run() }   // app.delegate is weak
 }

@@ -1,6 +1,6 @@
 # 🔥 TokenBurn
 
-<!-- TODO: build status badge once CI is enabled (workflow staged at ci/build.yml, blocked on gh token `workflow` scope) -->
+![build](https://github.com/dethok/tokenburn/actions/workflows/build.yml/badge.svg)
 
 A free, native macOS menu bar app for watching your Claude Code and Codex usage: live rate-limit gauges, a Liquid Glass popover, and a local, on-device API-equivalent cost audit of your own session logs.
 
@@ -32,8 +32,10 @@ This builds the app and installs it to `~/Applications/TokenBurn.app`. Launch it
 
 ## Requirements
 
-- Installing needs macOS 15.6 or later with Swift 6.2, because it builds from source. Swift 6.2 comes with Xcode 26 or Command Line Tools 26 (`xcode-select --install`).
-- macOS 26+ gets the Liquid Glass panel; macOS 15 gets a dark `NSVisualEffectView` panel. It has not been run on 15 yet, so [file an issue](https://github.com/dethok/tokenburn/issues) if something looks off.
+- Installing needs macOS 15.6 or later with Swift 6.2, because it builds from source.
+  - macOS 26 or later: run `xcode-select --install`, or update older Command Line Tools in System Settings > General > Software Update.
+  - macOS 15: Software Update stops at older tools (16.4). Get Xcode 26.3 from [Apple's developer downloads](https://developer.apple.com/download/all/) (free Apple Account), move it to Applications, open it once to accept the licence, then run `sudo xcode-select -s /Applications/Xcode.app`.
+- macOS 26+ gets the Liquid Glass panel; macOS 15 gets a dark `NSVisualEffectView` panel. Tested on macOS 15, 26 and 27 on Apple silicon, and on macOS 26 on a virtual Intel Mac. [File an issue](https://github.com/dethok/tokenburn/issues) if something looks off.
 - For Claude limits: a Claude subscription login through Claude Code. API-key users get cost estimates but no limits.
 - For Codex limits (optional): Codex signed in with ChatGPT. Codex API-key users get cost estimates but no limits.
 
